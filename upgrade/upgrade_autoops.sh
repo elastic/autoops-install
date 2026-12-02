@@ -57,6 +57,7 @@ EXIT_FAILED=1
 EXIT_USAGE=2
 EXIT_MANUAL=3          # an install was found, but this script does not upgrade that type
 EXIT_NOT_FOUND=4
+EXIT_NOTHING_TO_DO=5   # the agent is already on the requested version
 
 # ---------------------------
 # Helpers
@@ -94,11 +95,12 @@ Docker / Podman:
   --settle-seconds <n>    How long the new container must stay up (default: ${SETTLE_SECONDS})
 
 Exit codes:
-  0  upgraded, rolled back, or nothing to do
+  0  upgraded or rolled back (also: dry run, or cancelled at the prompt)
   1  the upgrade failed (the previous version was restored when possible)
   2  wrong usage
   3  an install was found that this script does not upgrade (Helm, ECK, Linux service)
   4  no AutoOps agent install was found
+  5  nothing to do: the agent is already on the requested version
 EOF
 }
 
@@ -138,7 +140,7 @@ check_version_change() {
   fi
   if [[ "$current" == "$VERSION" ]]; then
     log "The agent is already on version ${VERSION}. Nothing to do."
-    exit "$EXIT_OK"
+    exit "$EXIT_NOTHING_TO_DO"
   fi
   if version_lt "$VERSION" "$current" && [[ "$ALLOW_DOWNGRADE" == false ]]; then
     err "Version ${VERSION} is older than the installed version ${current}. Use --allow-downgrade to do this anyway."

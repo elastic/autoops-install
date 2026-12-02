@@ -146,11 +146,12 @@ If the new version does not become ready (Kubernetes) or does not stay up (Docke
 
 | Code | Description |
 |------|-------------|
-| `0` | Upgraded, rolled back, or nothing to do |
+| `0` | Upgraded or rolled back. Also a dry run, or an upgrade you cancelled at the prompt |
 | `1` | The upgrade failed; the previous version was restored when possible |
 | `2` | Wrong usage, or a choice is needed (for example, more than one install was found) |
 | `3` | An install was found that the script does not upgrade (ECK, Helm, Linux service) |
 | `4` | No AutoOps agent install was found |
+| `5` | Nothing to do: the agent is already on the requested version. Nothing was changed |
 
 ### Limits
 

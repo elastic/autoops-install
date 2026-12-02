@@ -383,7 +383,7 @@ assert_not_called "deployment/web"
 log_test "k8s: already on the requested version"
 MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
 run_upgrade --version 9.2.0 --yes
-assert_exit_code 0
+assert_exit_code 5
 assert_output_contains "already on version 9.2.0"
 assert_not_called "set image"
 
@@ -522,6 +522,17 @@ run_upgrade --version 9.4.9 --yes --settle-seconds 0 --no-pull
 assert_exit_code 0
 assert_not_called "docker pull"
 assert_called "docker run"
+
+log_test "docker: already on the requested version"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="$DOCKER_INSPECT"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.2.0 --yes --settle-seconds 0
+assert_exit_code 5
+assert_output_contains "already on version 9.2.0"
+assert_not_called "docker pull"
+assert_not_called "docker run"
+assert_not_called "docker rename"
 
 log_test "docker: a failed pull changes nothing"
 MOCK_DOCKER_PS="$DOCKER_PS"
