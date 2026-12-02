@@ -142,6 +142,15 @@ If the new version does not become ready (Kubernetes) or does not stay up (Docke
 | `--no-pull` | Docker / Podman | Do not pull the new image, for hosts where it was loaded by hand. |
 | `--settle-seconds` | Docker / Podman | Seconds the new container must stay up. Defaults to `20`. |
 
+### Checks before the upgrade
+
+Some versions changed the agent's own configuration (`otel_samples/autoops_es*.yml`). An install that keeps its old settings would break on them, so the script checks two things before it changes anything. `--dry-run` runs the same checks. An install that uses its own configuration file is not checked.
+
+| What changed | Since | What the script does |
+|--------------|-------|----------------------|
+| The exporter `otlphttp` was renamed to `otlp_http`. An agent started with `--set exporters::otlphttp::...` does not start on the new version. | `9.3.2` | Docker / Podman: renames the option in the command of the new container, and says so in the plan. Kubernetes: stops with exit code `3` and tells you what to edit, because the image and the arguments must change together. |
+| The agent authenticates with `ELASTIC_CLOUD_CONNECTED_MODE_API_KEY` instead of `AUTOOPS_TOKEN`. Without the variable the agent starts, but cannot send data. | `9.4.9` (9.4), `9.5.6` | Stops with exit code `3` when the variable is not set. The script does not add variables. On Kubernetes, variables that come from `envFrom` are not checked. |
+
 ### Exit Codes
 
 | Code | Description |
@@ -149,7 +158,7 @@ If the new version does not become ready (Kubernetes) or does not stay up (Docke
 | `0` | Upgraded or rolled back. Also a dry run, or an upgrade you cancelled at the prompt |
 | `1` | The upgrade failed; the previous version was restored when possible |
 | `2` | Wrong usage, or a choice is needed (for example, more than one install was found) |
-| `3` | An install was found that the script does not upgrade (ECK, Helm, Linux service) |
+| `3` | An install was found that the script does not upgrade (ECK, Helm, Linux service), or that needs a change by hand first. Nothing was changed |
 | `4` | No AutoOps agent install was found |
 | `5` | Nothing to do: the agent is already on the requested version. Nothing was changed |
 

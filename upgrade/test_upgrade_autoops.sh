@@ -129,6 +129,11 @@ case " $* " in
     [[ -n "${MOCK_K8S_DEPLOYMENTS:-}" ]] && printf '%s\n' "$MOCK_K8S_DEPLOYMENTS"
     exit 0
     ;;
+  *" get deployment "*)
+    # The arguments and variable names of one container.
+    [[ -n "${MOCK_K8S_CONTAINER:-}" ]] && printf '%s\n' "$MOCK_K8S_CONTAINER"
+    exit "${MOCK_K8S_CONTAINER_RC:-0}"
+    ;;
   *" set image "*)
     exit "${MOCK_K8S_SET_IMAGE_RC:-0}"
     ;;
@@ -209,6 +214,7 @@ cp "${MOCK_BIN}/docker" "${MOCK_BIN}/podman"
 chmod +x "${MOCK_BIN}/kubectl" "${MOCK_BIN}/docker" "${MOCK_BIN}/podman"
 
 MOCK_VARS=(MOCK_K8S_UNREACHABLE MOCK_K8S_DEPLOYMENTS MOCK_K8S_SET_IMAGE_RC MOCK_K8S_ROLLOUT_RC
+  MOCK_K8S_CONTAINER MOCK_K8S_CONTAINER_RC
   MOCK_K8S_UNDO_RC MOCK_DOCKER_PS MOCK_PODMAN_PS MOCK_STATE MOCK_BACKUP_EXISTS MOCK_MOUNTS
   MOCK_INSPECT MOCK_IMAGE_MISSING MOCK_IMAGE_INSPECT MOCK_PULL_RC MOCK_RUN_RC)
 
@@ -247,6 +253,22 @@ K8S_ECK='elastic|policy-es-autoops||autoops-agent|autoops-agent=docker.elastic.c
 K8S_HELM='default|agent-autoops-release|Helm||agent=docker.elastic.co/elastic-agent/elastic-otel-collector-wolfi:9.2.0;'
 K8S_UNRELATED='default|web|||web=nginx:1.27;'
 
+# arg=<argument> and env=<variable name> lines of the agent container
+K8S_CONTAINER_STOCK='arg=--config
+arg=otel_samples/autoops_es.yml
+env=AUTOOPS_ES_URL
+env=AUTOOPS_OTEL_URL
+env=ELASTIC_CLOUD_CONNECTED_MODE_API_KEY'
+K8S_CONTAINER_TOKEN='arg=--config
+arg=otel_samples/autoops_es.yml
+env=AUTOOPS_ES_URL
+env=AUTOOPS_OTEL_URL
+env=AUTOOPS_TOKEN'
+K8S_OLD_EXPORTER_ARGS='arg=--set
+arg=exporters::otlphttp::sending_queue::batch::max_size=4194304
+arg=--set
+arg=exporters::otlphttp::sending_queue::batch::sizer=bytes'
+
 DOCKER_PS='autoops-agent|docker.elastic.co/elastic-agent/elastic-otel-collector-wolfi:9.2.0'
 
 DOCKER_INSPECT='name=/autoops-agent
@@ -274,6 +296,13 @@ env=ELASTIC_CONTAINER=true
 bind=/etc/autoops/ca.crt:/ca.crt:ro
 addhost=es.example:10.0.0.5
 port=127.0.0.1|13133|13133/tcp'
+
+# The same container, started with the batching options that 9.1 needed.
+DOCKER_INSPECT_OLD_EXPORTER="${DOCKER_INSPECT}
+cmd=--set
+cmd=exporters::otlphttp::sending_queue::batch::max_size=4194304
+cmd=--set
+cmd=exporters::otlphttp::sending_queue::batch::sizer=bytes"
 
 DOCKER_IMAGE_INSPECT='user=
 entrypoint=/usr/bin/tini
@@ -449,6 +478,91 @@ run_upgrade --target k8s --version 9.4.9 --yes
 assert_exit_code 1
 assert_output_contains "could not be queried"
 
+log_test "k8s: the container's arguments and variable names are read before the upgrade"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_STOCK"
+run_upgrade --version 9.4.9 --yes
+assert_exit_code 0
+assert_call_order "kubectl --namespace default get deployment autoops-elastic-agent" "set image"
+assert_called 'containers[?(@.name=="autoops-elastic-agent")]'
+assert_output_contains "Upgraded Deployment autoops-elastic-agent to 9.4.9."
+
+log_test "k8s: options on the old exporter name stop an upgrade to 9.3.2 or later"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="${K8S_CONTAINER_STOCK}
+${K8S_OLD_EXPORTER_ARGS}"
+run_upgrade --version 9.3.2 --yes
+assert_exit_code 3
+assert_output_contains "exporters::otlphttp::"
+assert_output_contains "rename exporters::otlphttp:: to exporters::otlp_http::"
+assert_output_contains "elastic-otel-collector-wolfi:9.3.2"
+assert_output_contains "Nothing was changed."
+assert_not_called "set image"
+
+log_test "k8s: options on the old exporter name are reported by a dry run too"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="${K8S_CONTAINER_STOCK}
+${K8S_OLD_EXPORTER_ARGS}"
+run_upgrade --version 9.4.9 --dry-run
+assert_exit_code 3
+assert_not_called "set image"
+
+log_test "k8s: options on the old exporter name are fine before 9.3.2"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="${K8S_CONTAINER_STOCK}
+${K8S_OLD_EXPORTER_ARGS}"
+run_upgrade --version 9.3.1 --yes
+assert_exit_code 0
+assert_called "set image"
+
+log_test "k8s: a custom configuration file is not checked"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER='arg=--config
+arg=/etc/custom/agent.yml
+arg=--set
+arg=exporters::otlphttp::timeout=30s
+env=AUTOOPS_OTEL_URL'
+run_upgrade --version 9.4.9 --yes
+assert_exit_code 0
+assert_called "set image"
+
+log_test "k8s: a missing API key variable stops an upgrade to a version that needs it"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_TOKEN"
+for version in 9.4.9 9.4.12 9.5.6 9.6.0 10.0.0; do
+  : >"$MOCK_LOG"
+  run_upgrade --version "$version" --yes
+  assert_exit_code 3
+  assert_output_contains "authenticates to AutoOps with ELASTIC_CLOUD_CONNECTED_MODE_API_KEY"
+  assert_not_called "set image"
+done
+
+log_test "k8s: a missing API key variable is fine for versions that use the token"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_TOKEN"
+for version in 9.3.2 9.4.8 9.5.0 9.5.5; do
+  : >"$MOCK_LOG"
+  run_upgrade --version "$version" --yes
+  assert_exit_code 0
+  assert_called "set image"
+done
+
+log_test "k8s: variables that come from envFrom are not judged"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="${K8S_CONTAINER_TOKEN}
+envfrom=yes"
+run_upgrade --version 9.4.9 --yes
+assert_exit_code 0
+assert_called "set image"
+
+log_test "k8s: the upgrade goes on with a warning when the container cannot be read"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER_RC=1
+run_upgrade --version 9.4.9 --yes
+assert_exit_code 0
+assert_output_contains "could not be read, so they were not checked"
+assert_called "set image"
+
 # ---------------------------
 # Docker / Podman
 # ---------------------------
@@ -533,6 +647,103 @@ assert_output_contains "already on version 9.2.0"
 assert_not_called "docker pull"
 assert_not_called "docker run"
 assert_not_called "docker rename"
+
+log_test "docker: options on the old exporter name are renamed for 9.3.2 or later"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="$DOCKER_INSPECT_OLD_EXPORTER"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --yes --settle-seconds 0
+assert_exit_code 0
+assert_called "elastic-otel-collector-wolfi:9.4.9 --config otel_samples/autoops_es.yml --set exporters::otlp_http::sending_queue::batch::max_size=4194304 --set exporters::otlp_http::sending_queue::batch::sizer=bytes"
+assert_not_called "exporters::otlphttp::"
+assert_output_contains "exporters::otlphttp:: becomes exporters::otlp_http:: (2 option(s))"
+assert_output_contains "Upgraded container autoops-agent to 9.4.9."
+
+log_test "docker: the rename is shown by a dry run, which changes nothing"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="$DOCKER_INSPECT_OLD_EXPORTER"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --dry-run
+assert_exit_code 0
+assert_output_contains "exporters::otlphttp:: becomes exporters::otlp_http:: (2 option(s))"
+assert_output_contains "exporters::otlp_http::sending_queue::batch::sizer=bytes"
+assert_not_called "docker run"
+assert_not_called "docker stop"
+
+log_test "docker: options on the old exporter name are kept before 9.3.2"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="$DOCKER_INSPECT_OLD_EXPORTER"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.3.1 --yes --settle-seconds 0
+assert_exit_code 0
+assert_called "--set exporters::otlphttp::sending_queue::batch::sizer=bytes"
+assert_not_called "exporters::otlp_http::"
+assert_output_not_contains "becomes"
+
+log_test "docker: a downgrade below 9.3.2 gets the old exporter name back"
+MOCK_DOCKER_PS='autoops-agent|docker.elastic.co/elastic-agent/elastic-otel-collector-wolfi:9.4.9'
+MOCK_INSPECT="${DOCKER_INSPECT_OLD_EXPORTER//otlphttp/otlp_http}"
+MOCK_INSPECT="${MOCK_INSPECT//wolfi:9.2.0/wolfi:9.4.9}"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.2.0 --allow-downgrade --yes --settle-seconds 0
+assert_exit_code 0
+assert_called "--set exporters::otlphttp::sending_queue::batch::sizer=bytes"
+assert_not_called "exporters::otlp_http::"
+
+log_test "docker: a custom configuration file keeps its exporter options"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="${DOCKER_INSPECT_OLD_EXPORTER/cmd=otel_samples/cmd=custom}"
+MOCK_INSPECT="${MOCK_INSPECT/env=ELASTIC_CLOUD_CONNECTED_MODE_API_KEY=TOP-SECRET-KEY
+/}"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --yes --settle-seconds 0
+assert_exit_code 0
+assert_called "--set exporters::otlphttp::sending_queue::batch::sizer=bytes"
+assert_not_called "exporters::otlp_http::"
+
+log_test "docker: a missing API key variable stops an upgrade to a version that needs it"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="${DOCKER_INSPECT/ELASTIC_CLOUD_CONNECTED_MODE_API_KEY=TOP-SECRET-KEY/AUTOOPS_TOKEN=TOP-SECRET-TOKEN}"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+for version in 9.4.9 9.5.6; do
+  : >"$MOCK_LOG"
+  run_upgrade --version "$version" --yes --settle-seconds 0
+  assert_exit_code 3
+  assert_output_contains "authenticates to AutoOps with ELASTIC_CLOUD_CONNECTED_MODE_API_KEY"
+  assert_output_contains "Nothing was changed."
+  assert_output_not_contains "TOP-SECRET-TOKEN"
+  assert_not_called "docker pull"
+  assert_not_called "docker stop"
+  assert_not_called "docker run"
+done
+
+log_test "docker: the API key message also names the exporter rename when both apply"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="${DOCKER_INSPECT_OLD_EXPORTER/ELASTIC_CLOUD_CONNECTED_MODE_API_KEY=TOP-SECRET-KEY/AUTOOPS_TOKEN=TOP-SECRET-TOKEN}"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.5.6 --yes --settle-seconds 0
+assert_exit_code 3
+assert_output_contains "also rename exporters::otlphttp:: to exporters::otlp_http::"
+assert_not_called "docker run"
+
+log_test "docker: an empty API key variable counts as missing"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="${DOCKER_INSPECT/ELASTIC_CLOUD_CONNECTED_MODE_API_KEY=TOP-SECRET-KEY/ELASTIC_CLOUD_CONNECTED_MODE_API_KEY=}"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --dry-run
+assert_exit_code 3
+assert_not_called "docker run"
+
+log_test "docker: a missing API key variable is fine for versions that use the token"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="${DOCKER_INSPECT/ELASTIC_CLOUD_CONNECTED_MODE_API_KEY=TOP-SECRET-KEY/AUTOOPS_TOKEN=TOP-SECRET-TOKEN}"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+for version in 9.4.8 9.5.5; do
+  : >"$MOCK_LOG"
+  run_upgrade --version "$version" --yes --settle-seconds 0
+  assert_exit_code 0
+  assert_called "docker run"
+done
 
 log_test "docker: a failed pull changes nothing"
 MOCK_DOCKER_PS="$DOCKER_PS"

@@ -55,7 +55,7 @@ CONTAINER=""
 EXIT_OK=0
 EXIT_FAILED=1
 EXIT_USAGE=2
-EXIT_MANUAL=3          # an install was found, but this script does not upgrade that type
+EXIT_MANUAL=3          # an install was found, but this script does not upgrade it as it is
 EXIT_NOT_FOUND=4
 EXIT_NOTHING_TO_DO=5   # the agent is already on the requested version
 
@@ -98,7 +98,8 @@ Exit codes:
   0  upgraded or rolled back (also: dry run, or cancelled at the prompt)
   1  the upgrade failed (the previous version was restored when possible)
   2  wrong usage
-  3  an install was found that this script does not upgrade (Helm, ECK, Linux service)
+  3  an install was found that this script does not upgrade (Helm, ECK, Linux service),
+     or that needs a change by hand first (the script says which)
   4  no AutoOps agent install was found
   5  nothing to do: the agent is already on the requested version
 EOF
@@ -129,6 +130,38 @@ split_image() {
 version_lt() {
   [[ "$1" != "$2" ]] && [[ "$(printf '%s\n%s\n' "$1" "$2" | sort -V | head -n 1)" == "$1" ]]
 }
+
+# version_ge <a> <b>: true when a is b or newer.
+version_ge() {
+  ! version_lt "$1" "$2"
+}
+
+# The agent's own configuration (otel_samples/autoops_es*.yml) changed between
+# versions in two ways that break an install whose settings are kept as they are.
+
+# exporter_name <version>: the name of the exporter that sends to AutoOps.
+# It was renamed from otlphttp to otlp_http in 9.3.2 (elastic/elastic-agent#13094).
+exporter_name() {
+  if version_ge "${1%-SNAPSHOT}" "9.3.2"; then
+    echo "otlp_http"
+  else
+    echo "otlphttp"
+  fi
+}
+
+# needs_api_key <version>: true when that version authenticates to AutoOps with
+# ELASTIC_CLOUD_CONNECTED_MODE_API_KEY: 9.4.9 and later 9.4 versions, and 9.5.6
+# and later (elastic/elastic-agent#17100).
+needs_api_key() {
+  local v="${1%-SNAPSHOT}"
+  if version_ge "$v" "9.5.6"; then
+    return 0
+  fi
+  version_ge "$v" "9.4.9" && version_lt "$v" "9.5.0"
+}
+
+API_KEY_VAR="ELASTIC_CLOUD_CONNECTED_MODE_API_KEY"
+STOCK_CONFIG="otel_samples/autoops_es"
 
 # check_version_change <current tag>: exits when there is nothing to do or the
 # change is a downgrade that was not asked for.
@@ -287,6 +320,50 @@ k8s_pick_container() {
   [[ -n "$K8S_PICKED_NAME" ]]
 }
 
+# One "key=value" line per argument and per environment variable name of one container.
+# Only names are read, never values.
+K8S_CONTAINER_TEMPLATE='{range .spec.template.spec.containers[?(@.name=="%s")]}{range .command[*]}{"arg="}{@}{"\n"}{end}{range .args[*]}{"arg="}{@}{"\n"}{end}{range .env[*]}{"env="}{.name}{"\n"}{end}{range .envFrom[*]}{"envfrom=yes\n"}{end}{end}'
+
+# k8s_preflight <namespace> <deployment> <container> <new image>: exits when the
+# container's kept settings would not work with the new version.
+k8s_preflight() {
+  local ns="$1" name="$2" container="$3" new_image="$4" template info args wrong right
+  # shellcheck disable=SC2059 # the template is the format string
+  template="$(printf "$K8S_CONTAINER_TEMPLATE" "$container")"
+
+  if ! info="$("${KUBECTL[@]}" --namespace "$ns" get deployment "$name" --request-timeout=15s -o "jsonpath=${template}" 2>/dev/null)"; then
+    warn "The arguments and environment of container ${container} could not be read, so they were not checked against version ${VERSION}."
+    return 0
+  fi
+
+  args="$(field "$info" arg)"
+  # The checks below are about the agent's own configuration. A custom one is left alone.
+  [[ "$args" == *"$STOCK_CONFIG"* ]] || return 0
+
+  right="$(exporter_name "$VERSION")"
+  if [[ "$right" == "otlp_http" ]]; then wrong="otlphttp"; else wrong="otlp_http"; fi
+  if [[ "$args" == *"exporters::${wrong}::"* ]]; then
+    err "Container ${container} sets options on the exporter '${wrong}' in its arguments (exporters::${wrong}::...)."
+    err "Version ${VERSION} names this exporter '${right}', so the agent would not start with these arguments."
+    err "Nothing was changed. Change the image and the arguments together, in one edit:"
+    err ""
+    err "  kubectl --namespace ${ns} edit deployment ${name}"
+    err ""
+    err "  - set the image of container ${container} to ${new_image}"
+    err "  - rename exporters::${wrong}:: to exporters::${right}:: in its arguments"
+    exit "$EXIT_MANUAL"
+  fi
+
+  if needs_api_key "$VERSION" && [[ -z "$(field "$info" envfrom)" ]] \
+    && ! grep -Fxq -- "$API_KEY_VAR" <<<"$(field "$info" env)"; then
+    err "Version ${VERSION} authenticates to AutoOps with ${API_KEY_VAR},"
+    err "and container ${container} does not set it. The agent would start, but could not send data."
+    err "Nothing was changed. Add ${API_KEY_VAR} to the container's environment"
+    err "(see k8s/autoops_agent_deployment.yaml in this repository), then run this script again."
+    exit "$EXIT_MANUAL"
+  fi
+}
+
 k8s_run() {
   local line="$1" ns name managed type containers new_image
   IFS='|' read -r ns name managed type containers <<<"$line"
@@ -340,6 +417,7 @@ k8s_run() {
   split_image "$K8S_PICKED_IMAGE"
   check_version_change "$IMG_TAG"
   new_image="${IMG_REPO}:${VERSION}"
+  k8s_preflight "$ns" "$name" "$K8S_PICKED_NAME" "$new_image"
 
   log ""
   log "Plan:"
@@ -516,6 +594,7 @@ runtime_run() {
   local name="$1" info image_info old_image new_image backup was_running value
   local run_args=() cmd_args=() host_ip host_port container_port
   local type source target readonly mount
+  local has_api_key=false stock_config=false wrong right renamed=0 i
 
   RUNTIME="$2"
   name="${name#/}"
@@ -565,6 +644,9 @@ runtime_run() {
       continue
     fi
     printf '%s\n' "$value" >>"$ENV_FILE"
+    if [[ "$value" == "${API_KEY_VAR}="?* ]]; then
+      has_api_key=true
+    fi
     env_names+="${value%%=*} "
     ENV_COUNT=$((ENV_COUNT + 1))
   done <<<"$(field "$info" env)"
@@ -637,6 +719,34 @@ runtime_run() {
     done <<<"$(field "$info" cmd)"
   fi
 
+  # --- Settings that the new version's own configuration no longer accepts ---
+  # A custom configuration file is left alone.
+  for value in ${cmd_args[@]+"${cmd_args[@]}"}; do
+    [[ "$value" == *"$STOCK_CONFIG"* ]] && stock_config=true
+  done
+  if [[ "$stock_config" == true ]]; then
+    right="$(exporter_name "$VERSION")"
+    if [[ "$right" == "otlp_http" ]]; then wrong="otlphttp"; else wrong="otlp_http"; fi
+    for i in "${!cmd_args[@]}"; do
+      if [[ "${cmd_args[$i]}" == *"exporters::${wrong}::"* ]]; then
+        cmd_args[i]="${cmd_args[$i]//exporters::${wrong}::/exporters::${right}::}"
+        renamed=$((renamed + 1))
+      fi
+    done
+
+    if needs_api_key "$VERSION" && [[ "$has_api_key" == false ]]; then
+      err "Version ${VERSION} authenticates to AutoOps with ${API_KEY_VAR},"
+      err "and container ${name} does not set it. The agent would start, but could not send data."
+      err "Nothing was changed. This script keeps the environment as it is and does not add variables."
+      err "Start the container again from your original command, with ${API_KEY_VAR} added"
+      err "and the image ${new_image}."
+      if [[ $renamed -gt 0 ]]; then
+        err "In that command, also rename exporters::${wrong}:: to exporters::${right}::, the name version ${VERSION} uses."
+      fi
+      exit "$EXIT_MANUAL"
+    fi
+  fi
+
   run_args+=("$new_image")
   run_args+=(${cmd_args[@]+"${cmd_args[@]}"})
 
@@ -648,6 +758,10 @@ runtime_run() {
   log "  The current container is stopped and kept as ${backup}, so it can be restored."
   if container_exists "$backup"; then
     log "  An older backup container named ${backup} exists and will be removed first."
+  fi
+  if [[ $renamed -gt 0 ]]; then
+    log "  Changed in the command: exporters::${wrong}:: becomes exporters::${right}:: (${renamed} option(s))."
+    log "  Version ${VERSION} names this exporter '${right}'; with the old name the agent would not start."
   fi
   log "  The new container is started with:"
   print_command "$RUNTIME" "${run_args[@]}"
