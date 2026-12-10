@@ -129,6 +129,10 @@ case " $* " in
     [[ -n "${MOCK_K8S_DEPLOYMENTS:-}" ]] && printf '%s\n' "$MOCK_K8S_DEPLOYMENTS"
     exit 0
     ;;
+  *" get deployment "*'name=="GOMEMLIMIT"'*)
+    printf '%s' "${MOCK_K8S_GOMEMLIMIT:-}"
+    exit 0
+    ;;
   *" get deployment "*)
     # The arguments and variable names of one container.
     [[ -n "${MOCK_K8S_CONTAINER:-}" ]] && printf '%s\n' "$MOCK_K8S_CONTAINER"
@@ -214,7 +218,7 @@ cp "${MOCK_BIN}/docker" "${MOCK_BIN}/podman"
 chmod +x "${MOCK_BIN}/kubectl" "${MOCK_BIN}/docker" "${MOCK_BIN}/podman"
 
 MOCK_VARS=(MOCK_K8S_UNREACHABLE MOCK_K8S_DEPLOYMENTS MOCK_K8S_SET_IMAGE_RC MOCK_K8S_ROLLOUT_RC
-  MOCK_K8S_CONTAINER MOCK_K8S_CONTAINER_RC
+  MOCK_K8S_CONTAINER MOCK_K8S_CONTAINER_RC MOCK_K8S_GOMEMLIMIT
   MOCK_K8S_UNDO_RC MOCK_DOCKER_PS MOCK_PODMAN_PS MOCK_STATE MOCK_BACKUP_EXISTS MOCK_MOUNTS
   MOCK_INSPECT MOCK_IMAGE_MISSING MOCK_IMAGE_INSPECT MOCK_PULL_RC MOCK_RUN_RC)
 
@@ -876,6 +880,7 @@ DOCKER_NO_GOMEMLIMIT="${DOCKER_INSPECT/env=GOMEMLIMIT=720MiB
 DOCKER_NO_LIMIT="${DOCKER_NO_GOMEMLIMIT/memory=943718400
 memswap=1887436800/memory=0
 memswap=0}"
+DOCKER_OWN_GOMEMLIMIT="${DOCKER_INSPECT/env=GOMEMLIMIT=720MiB/env=GOMEMLIMIT=650MiB}"
 DOCKER_NO_LIMIT_OWN_GOMEMLIMIT="${DOCKER_INSPECT/memory=943718400
 memswap=1887436800/memory=0
 memswap=0}"
@@ -947,6 +952,32 @@ assert_output_contains "GOMEMLIMIT: kept as you set it"
 assert_called "\"limits\":{\"memory\":\"2Gi\"}"
 assert_not_called "\"name\":\"GOMEMLIMIT\""
 
+log_test "defaults k8s: a GOMEMLIMIT at 80% of the old limit follows --memory-limit"
+MOCK_K8S_DEPLOYMENTS="$K8S_LIMIT_GOMEMLIMIT"
+MOCK_K8S_GOMEMLIMIT="819MiB"
+run_upgrade --version 9.4.9 --yes --memory-limit 2Gi
+assert_exit_code 0
+assert_output_contains "GOMEMLIMIT: 1638MiB (80% of the new memory limit; it was 80% of the old one)"
+assert_output_not_contains "819MiB"
+assert_called "\"env\":[{\"name\":\"GOMEMLIMIT\",\"value\":\"1638MiB\"}]"
+assert_called "\"limits\":{\"memory\":\"2Gi\"}"
+
+log_test "defaults k8s: another GOMEMLIMIT value is kept with --memory-limit"
+MOCK_K8S_DEPLOYMENTS="$K8S_LIMIT_GOMEMLIMIT"
+MOCK_K8S_GOMEMLIMIT="700MiB"
+run_upgrade --version 9.4.9 --yes --memory-limit 2Gi
+assert_exit_code 0
+assert_output_contains "GOMEMLIMIT: kept as you set it"
+assert_not_called "\"name\":\"GOMEMLIMIT\""
+
+log_test "defaults k8s: the GOMEMLIMIT value is not looked up without --memory-limit"
+MOCK_K8S_DEPLOYMENTS="$K8S_LIMIT_GOMEMLIMIT"
+MOCK_K8S_GOMEMLIMIT="819MiB"
+run_upgrade --version 9.4.9 --yes
+assert_exit_code 0
+assert_not_called 'name=="GOMEMLIMIT"'
+assert_not_called "\"name\":\"GOMEMLIMIT\""
+
 log_test "defaults k8s: --memory-limit equal to the current limit changes no resources"
 MOCK_K8S_DEPLOYMENTS="$K8S_LIMIT"
 run_upgrade --version 9.4.9 --yes --memory-limit 400Mi
@@ -1007,16 +1038,31 @@ else
   log_fail "Env file should have GOMEMLIMIT=720MiB once"
 fi
 
-log_test "defaults docker: a GOMEMLIMIT you set is never changed"
+log_test "defaults docker: a GOMEMLIMIT at 80% of the old limit follows --memory-limit"
 MOCK_DOCKER_PS="$DOCKER_PS"
 MOCK_INSPECT="$DOCKER_INSPECT"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --yes --settle-seconds 0 --memory-limit 2Gi
+assert_exit_code 0
+assert_output_contains "GOMEMLIMIT: 1638MiB (80% of the new memory limit; it was 80% of the old one)"
+assert_output_not_contains "720MiB"
+assert_called "--memory 2147483648"
+if [[ -f "$MOCK_ENV_COPY" && "$(grep '^GOMEMLIMIT=' "$MOCK_ENV_COPY")" == "GOMEMLIMIT=1638MiB" ]]; then
+  log_pass "Env file has the new GOMEMLIMIT once"
+else
+  log_fail "Env file should have GOMEMLIMIT=1638MiB once"
+fi
+
+log_test "defaults docker: a GOMEMLIMIT you set is never changed"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="$DOCKER_OWN_GOMEMLIMIT"
 MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
 run_upgrade --version 9.4.9 --yes --settle-seconds 0 --memory-limit 2Gi
 assert_exit_code 0
 assert_output_contains "GOMEMLIMIT: kept as you set it"
 assert_called "--memory 2147483648"
 assert_not_called "--memory-swap"
-if [[ -f "$MOCK_ENV_COPY" && "$(grep '^GOMEMLIMIT=' "$MOCK_ENV_COPY")" == "GOMEMLIMIT=720MiB" ]]; then
+if [[ -f "$MOCK_ENV_COPY" && "$(grep '^GOMEMLIMIT=' "$MOCK_ENV_COPY")" == "GOMEMLIMIT=650MiB" ]]; then
   log_pass "Env file keeps the user's GOMEMLIMIT"
 else
   log_fail "Env file should keep the user's GOMEMLIMIT"

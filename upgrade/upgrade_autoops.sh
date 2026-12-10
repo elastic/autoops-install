@@ -325,8 +325,11 @@ DEFAULTS_NEW_GOMEMLIMIT=""  # GOMEMLIMIT to add, or empty
 DEFAULTS_NOTES=()           # lines for the plan
 
 # plan_defaults <current limit in bytes, or empty> <current limit as shown> <has GOMEMLIMIT: true|false>
+#               [current GOMEMLIMIT value, when it could be read]
+# The current GOMEMLIMIT value is only compared, never printed.
 plan_defaults() {
-  local current_bytes="$1" current_shown="$2" has_gomemlimit="$3" effective_bytes wanted_bytes
+  local current_bytes="$1" current_shown="$2" has_gomemlimit="$3" current_gomemlimit="${4:-}"
+  local effective_bytes wanted_bytes
   DEFAULTS_NEW_LIMIT=""
   DEFAULTS_NEW_GOMEMLIMIT=""
   DEFAULTS_NOTES=()
@@ -346,7 +349,14 @@ plan_defaults() {
   fi
 
   if [[ "$has_gomemlimit" == true ]]; then
-    if [[ -n "$DEFAULTS_NEW_LIMIT" ]]; then
+    if [[ -z "$DEFAULTS_NEW_LIMIT" ]]; then
+      :
+    elif [[ -n "$current_bytes" && "$current_gomemlimit" == "$(gomemlimit_for "$current_bytes")" ]]; then
+      # It is what this script derives from the old limit, so it follows the new
+      # one. Left as it was, it would sit far below (or above) the new limit.
+      DEFAULTS_NEW_GOMEMLIMIT="$(gomemlimit_for "$effective_bytes")"
+      DEFAULTS_NOTES+=("GOMEMLIMIT: ${DEFAULTS_NEW_GOMEMLIMIT} (${GOMEMLIMIT_PERCENT}% of the new memory limit; it was ${GOMEMLIMIT_PERCENT}% of the old one)")
+    else
       DEFAULTS_NOTES+=("GOMEMLIMIT: kept as you set it. Check that it is still below the new memory limit.")
     fi
   elif [[ -n "$effective_bytes" ]]; then
@@ -466,8 +476,19 @@ k8s_pick_container() {
 }
 
 # One "key=value" line per argument and per environment variable name of one container.
-# Only names are read, never values.
+# Only names are read, never values (GOMEMLIMIT is the one exception, see k8s_gomemlimit).
 K8S_CONTAINER_TEMPLATE='{range .spec.template.spec.containers[?(@.name=="%s")]}{range .command[*]}{"arg="}{@}{"\n"}{end}{range .args[*]}{"arg="}{@}{"\n"}{end}{range .env[*]}{"env="}{.name}{"\n"}{end}{range .envFrom[*]}{"envfrom=yes\n"}{end}{end}'
+
+# k8s_gomemlimit <namespace> <deployment> <container>: prints the container's
+# GOMEMLIMIT when it is set as a plain value. Prints nothing when it comes from
+# a Secret or ConfigMap, or cannot be read.
+K8S_GOMEMLIMIT_TEMPLATE='{.spec.template.spec.containers[?(@.name=="%s")].env[?(@.name=="GOMEMLIMIT")].value}'
+k8s_gomemlimit() {
+  local template
+  # shellcheck disable=SC2059 # the template is the format string
+  template="$(printf "$K8S_GOMEMLIMIT_TEMPLATE" "$3")"
+  "${KUBECTL[@]}" --namespace "$1" get deployment "$2" --request-timeout=15s -o "jsonpath=${template}" 2>/dev/null || true
+}
 
 # k8s_preflight <namespace> <deployment> <container> <new image>: exits when the
 # container's kept settings would not work with the new version.
@@ -564,13 +585,16 @@ k8s_run() {
   new_image="${IMG_REPO}:${VERSION}"
   k8s_preflight "$ns" "$name" "$K8S_PICKED_NAME" "$new_image"
 
-  local limit_bytes="" has_gomemlimit=false patch
+  local limit_bytes="" has_gomemlimit=false current_gomemlimit="" patch
   if [[ -n "$K8S_PICKED_LIMIT" ]] && ! limit_bytes="$(quantity_to_bytes "$K8S_PICKED_LIMIT")"; then
     warn "The memory limit '${K8S_PICKED_LIMIT}' is in a form this script does not read, so GOMEMLIMIT is not derived from it."
     limit_bytes=""
   fi
   [[ "$K8S_PICKED_ENVS" == *",GOMEMLIMIT,"* ]] && has_gomemlimit=true
-  plan_defaults "$limit_bytes" "$K8S_PICKED_LIMIT" "$has_gomemlimit"
+  if [[ "$has_gomemlimit" == true && -n "$MEMORY_LIMIT" && "$APPLY_DEFAULTS" == true ]]; then
+    current_gomemlimit="$(k8s_gomemlimit "$ns" "$name" "$K8S_PICKED_NAME")"
+  fi
+  plan_defaults "$limit_bytes" "$K8S_PICKED_LIMIT" "$has_gomemlimit" "$current_gomemlimit"
 
   if [[ "$SAME_VERSION" == true ]] && ! defaults_pending; then
     log "The agent is already on version ${VERSION}. Nothing to do."
@@ -836,11 +860,18 @@ runtime_run() {
   # --- Recommended settings ---
   memory_bytes="$(first_field "$info" memory)"
   [[ "$memory_bytes" =~ ^[0-9]+$ && "$memory_bytes" -gt 0 ]] || memory_bytes=""
-  grep -q '^GOMEMLIMIT=' <<<"$(field "$info" env)" && has_gomemlimit=true
-  plan_defaults "$memory_bytes" "${memory_bytes:+$((memory_bytes / 1024 / 1024))Mi}" "$has_gomemlimit"
+  value="$(field "$info" env | grep '^GOMEMLIMIT=' | head -n 1 || true)"
+  [[ -n "$value" ]] && has_gomemlimit=true
+  plan_defaults "$memory_bytes" "${memory_bytes:+$((memory_bytes / 1024 / 1024))Mi}" "$has_gomemlimit" "${value#GOMEMLIMIT=}"
   if [[ -n "$DEFAULTS_NEW_GOMEMLIMIT" ]]; then
+    if grep -q '^GOMEMLIMIT=' "$ENV_FILE"; then
+      # Replace the kept value instead of adding a second one.
+      (umask 077 && grep -v '^GOMEMLIMIT=' "$ENV_FILE" >"${ENV_FILE}.new" || true)
+      mv "${ENV_FILE}.new" "$ENV_FILE"
+    else
+      ENV_COUNT=$((ENV_COUNT + 1))
+    fi
     printf 'GOMEMLIMIT=%s\n' "$DEFAULTS_NEW_GOMEMLIMIT" >>"$ENV_FILE"
-    ENV_COUNT=$((ENV_COUNT + 1))
   fi
 
   if [[ "$SAME_VERSION" == true ]] && ! defaults_pending; then

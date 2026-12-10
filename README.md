@@ -129,7 +129,7 @@ An upgrade also brings in the recommended memory settings when they are missing.
 
 | Setting | What the script does |
 |---------|----------------------|
-| `GOMEMLIMIT` | Added at 80% of the agent's memory limit when the agent has a memory limit and no `GOMEMLIMIT`. A `GOMEMLIMIT` you set yourself is never changed. |
+| `GOMEMLIMIT` | Added at 80% of the agent's memory limit when the agent has a memory limit and no `GOMEMLIMIT`. A `GOMEMLIMIT` you set yourself is never changed, with one exception: when you pass `--memory-limit` and the current `GOMEMLIMIT` is exactly 80% of the old limit, it is moved to 80% of the new limit, so a value from an earlier run does not stay far below or above the new limit. |
 | Memory limit | Not set on its own, because the right size depends on the monitored cluster. Pass `--memory-limit <size>` (for example `512Mi`) to set it; `GOMEMLIMIT` then follows it. On Kubernetes the memory request is set to the same value. |
 | Scrape periods, send queue | Not changed by the script. They are part of the configuration inside the agent image, so the new version brings its own. A configuration you mounted yourself is left as it is. |
 
