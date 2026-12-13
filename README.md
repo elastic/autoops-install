@@ -154,6 +154,8 @@ A memory limit makes the container runtime restart the agent when it uses more t
 | `--allow-downgrade` | All | Allow `--version` to be older than the installed version. |
 | `--no-defaults` | All | Change the version only; do not add recommended settings. |
 | `--memory-limit` | Kubernetes, Docker / Podman | Set this memory limit on the agent, for example `512Mi` or `1Gi`. |
+| `--keep-unused-env` | Kubernetes, Docker / Podman | Keep `AUTOOPS_TOKEN` and `AUTOOPS_TEMP_RESOURCE_ID` on the agent even when the new version no longer reads them. |
+| `--reset-config` | Kubernetes, Docker / Podman | The agent runs a configuration file of your own: switch it to the one inside the new image (`otel_samples/autoops_es.yml`). |
 | `--namespace`, `--all-namespaces` | Kubernetes | Where to look for the Deployment. Defaults to the current namespace. |
 | `--context` | Kubernetes | The `kubectl` context to use. |
 | `--deployment` | Kubernetes | The Deployment name, if it is not `autoops-elastic-agent`. |
@@ -171,6 +173,19 @@ Some versions changed the agent's own configuration (`otel_samples/autoops_es*.y
 |--------------|-------|----------------------|
 | The exporter `otlphttp` was renamed to `otlp_http`. An agent started with `--set exporters::otlphttp::...` does not start on the new version. | `9.3.2` | Docker / Podman: renames the option in the command of the new container, and says so in the plan. Kubernetes: stops with exit code `3` and tells you what to edit, because the image and the arguments must change together. |
 | The agent authenticates with `ELASTIC_CLOUD_CONNECTED_MODE_API_KEY` instead of `AUTOOPS_TOKEN`. Without the variable the agent starts, but cannot send data. | `9.4.9` (9.4), `9.5.6` | Stops with exit code `3` when the variable is not set. The script does not add variables. On Kubernetes, variables that come from `envFrom` are not checked. |
+
+### The AutoOps token and the configuration file
+
+AutoOps no longer uses the AutoOps token. From `9.4.9` (9.4) and `9.5.6` the agent authenticates with `ELASTIC_CLOUD_CONNECTED_MODE_API_KEY`, and its configuration does not read `AUTOOPS_TOKEN` or `AUTOOPS_TEMP_RESOURCE_ID` any more. New tokens are no longer issued.
+
+| Case | What the script does |
+|------|----------------------|
+| The agent runs the configuration inside the image (`--config otel_samples/autoops_es.yml`) | The new image brings the new configuration, so nothing has to be copied. When the new version uses the API key, `AUTOOPS_TOKEN` and `AUTOOPS_TEMP_RESOURCE_ID` are removed from the agent. The plan lists them by name. Use `--keep-unused-env` to keep them. |
+| The agent runs a configuration file of your own | The file is kept as it is and is **not** updated; the plan says so. A copy of an older version still sends the token, so the two variables are kept. Use `--reset-config` to switch to the configuration inside the image; settings you made in your file are then not carried over. |
+| The agent is already on the requested version and still has the two variables | They are removed, so you can run the script only to clean up. |
+| A downgrade from an API key version to a token version, on an agent that has no `AUTOOPS_TOKEN` | Stops with exit code `3`: that version could not send data, and a new token cannot be issued. |
+
+A rollback brings the removed variables back: the backup container, or the previous Deployment revision, still has them. On Kubernetes the script removes the variables from the container only. Their values stay in the Secret they came from; remove those keys yourself once you no longer need to roll back.
 
 ### Exit Codes
 

@@ -129,6 +129,10 @@ case " $* " in
     [[ -n "${MOCK_K8S_DEPLOYMENTS:-}" ]] && printf '%s\n' "$MOCK_K8S_DEPLOYMENTS"
     exit 0
     ;;
+  *" get deployment "*'.args[*]}{@}'*)
+    [[ -n "${MOCK_K8S_ARGS:-}" ]] && printf '%s\n' "$MOCK_K8S_ARGS"
+    exit "${MOCK_K8S_ARGS_RC:-0}"
+    ;;
   *" get deployment "*'name=="GOMEMLIMIT"'*)
     printf '%s' "${MOCK_K8S_GOMEMLIMIT:-}"
     exit 0
@@ -218,7 +222,7 @@ cp "${MOCK_BIN}/docker" "${MOCK_BIN}/podman"
 chmod +x "${MOCK_BIN}/kubectl" "${MOCK_BIN}/docker" "${MOCK_BIN}/podman"
 
 MOCK_VARS=(MOCK_K8S_UNREACHABLE MOCK_K8S_DEPLOYMENTS MOCK_K8S_SET_IMAGE_RC MOCK_K8S_ROLLOUT_RC
-  MOCK_K8S_CONTAINER MOCK_K8S_CONTAINER_RC MOCK_K8S_GOMEMLIMIT
+  MOCK_K8S_CONTAINER MOCK_K8S_CONTAINER_RC MOCK_K8S_GOMEMLIMIT MOCK_K8S_ARGS MOCK_K8S_ARGS_RC
   MOCK_K8S_UNDO_RC MOCK_DOCKER_PS MOCK_PODMAN_PS MOCK_STATE MOCK_BACKUP_EXISTS MOCK_MOUNTS
   MOCK_INSPECT MOCK_IMAGE_MISSING MOCK_IMAGE_INSPECT MOCK_PULL_RC MOCK_RUN_RC)
 
@@ -555,7 +559,7 @@ log_test "k8s: variables that come from envFrom are not judged"
 MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
 MOCK_K8S_CONTAINER="${K8S_CONTAINER_TOKEN}
 envfrom=yes"
-run_upgrade --version 9.4.9 --yes
+run_upgrade --version 9.4.9 --yes --keep-unused-env
 assert_exit_code 0
 assert_called "set image"
 
@@ -687,7 +691,8 @@ assert_output_not_contains "becomes"
 log_test "docker: a downgrade below 9.3.2 gets the old exporter name back"
 MOCK_DOCKER_PS='autoops-agent|docker.elastic.co/elastic-agent/elastic-otel-collector-wolfi:9.4.9'
 MOCK_INSPECT="${DOCKER_INSPECT_OLD_EXPORTER//otlphttp/otlp_http}"
-MOCK_INSPECT="${MOCK_INSPECT//wolfi:9.2.0/wolfi:9.4.9}"
+MOCK_INSPECT="${MOCK_INSPECT//wolfi:9.2.0/wolfi:9.4.9}
+env=AUTOOPS_TOKEN=OLD-TOKEN"
 MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
 run_upgrade --version 9.2.0 --allow-downgrade --yes --settle-seconds 0
 assert_exit_code 0
@@ -1155,6 +1160,246 @@ run_upgrade --target k8s --version 9.4.9 --yes
 assert_exit_code 0
 assert_called "set image"
 assert_not_called "docker ps"
+
+# ---------------------------
+# Token removal and configuration
+# ---------------------------
+# An install from before the API key: it has the token, the temp resource ID and the key.
+K8S_CONTAINER_OLD='arg=--config
+arg=otel_samples/autoops_es.yml
+env=AUTOOPS_ES_URL
+env=AUTOOPS_OTEL_URL
+env=AUTOOPS_TOKEN
+env=AUTOOPS_TEMP_RESOURCE_ID
+env=ELASTIC_CLOUD_CONNECTED_MODE_API_KEY'
+K8S_CONTAINER_OWN_CONFIG='arg=--config
+arg=/etc/autoops/my_autoops_es.yml
+env=AUTOOPS_ES_URL
+env=AUTOOPS_TOKEN
+env=ELASTIC_CLOUD_CONNECTED_MODE_API_KEY'
+DOCKER_OLD="${DOCKER_INSPECT}
+env=AUTOOPS_TOKEN=OLD-TOKEN-VALUE
+env=AUTOOPS_TEMP_RESOURCE_ID=TEMP-ID-VALUE"
+OWN_CONFIG_CMD='cmd=/etc/autoops/my_autoops_es.yml'
+DOCKER_OWN_CONFIG="${DOCKER_OLD/cmd=otel_samples\/autoops_es.yml/$OWN_CONFIG_CMD}"
+
+log_test "token k8s: unused variables are removed in one patch with the image"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_OLD"
+run_upgrade --version 9.4.9 --yes
+assert_exit_code 0
+assert_output_contains "Removed from the container's environment: AUTOOPS_TOKEN AUTOOPS_TEMP_RESOURCE_ID"
+assert_output_contains "Configuration: the one inside the image (otel_samples/autoops_es.yml)"
+assert_called "\"image\":\"${IMG}:9.4.9\",\"env\":[{\"name\":\"AUTOOPS_TOKEN\",\"\$patch\":\"delete\"},{\"name\":\"AUTOOPS_TEMP_RESOURCE_ID\",\"\$patch\":\"delete\"}]"
+assert_not_called "set image"
+assert_output_contains "still in the Secret"
+
+log_test "token k8s: removal and GOMEMLIMIT share one env list"
+MOCK_K8S_DEPLOYMENTS="$K8S_LIMIT"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_OLD"
+run_upgrade --version 9.4.9 --yes
+assert_exit_code 0
+assert_called "\"env\":[{\"name\":\"GOMEMLIMIT\",\"value\":\"320MiB\"},{\"name\":\"AUTOOPS_TOKEN\",\"\$patch\":\"delete\"},{\"name\":\"AUTOOPS_TEMP_RESOURCE_ID\",\"\$patch\":\"delete\"}]"
+
+log_test "token k8s: --dry-run shows the removal and changes nothing"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_OLD"
+run_upgrade --version 9.4.9 --dry-run
+assert_exit_code 0
+assert_output_contains "Removed from the container's environment: AUTOOPS_TOKEN AUTOOPS_TEMP_RESOURCE_ID"
+assert_not_called " patch "
+assert_not_called "set image"
+
+log_test "token k8s: --keep-unused-env keeps them"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_OLD"
+run_upgrade --version 9.4.9 --yes --keep-unused-env
+assert_exit_code 0
+assert_output_not_contains "Removed from"
+assert_called "set image"
+assert_not_called " patch "
+
+log_test "token k8s: nothing is removed for a version that still uses the token"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_OLD"
+run_upgrade --version 9.4.8 --yes
+assert_exit_code 0
+assert_output_not_contains "Removed from"
+assert_called "set image"
+
+log_test "token k8s: a leftover token is removed when the version is already current"
+MOCK_K8S_DEPLOYMENTS="${K8S_PLAIN//:9.2.0/:9.4.9}"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_OLD"
+run_upgrade --version 9.4.9 --yes
+assert_exit_code 0
+assert_output_contains "Image next: unchanged (already on 9.4.9)"
+assert_called "\"\$patch\":\"delete\""
+
+log_test "token k8s: a downgrade to a token version without a token is refused"
+MOCK_K8S_DEPLOYMENTS="${K8S_PLAIN//:9.2.0/:9.4.9}"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_STOCK"
+run_upgrade --version 9.4.8 --allow-downgrade --yes
+assert_exit_code 3
+assert_output_contains "New tokens are no longer issued"
+assert_not_called "set image"
+assert_not_called " patch "
+
+log_test "config k8s: your own configuration file is kept, with a warning, and so is the token"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_OWN_CONFIG"
+run_upgrade --version 9.4.9 --yes
+assert_exit_code 0
+assert_output_contains "Configuration: your own file (/etc/autoops/my_autoops_es.yml), kept as it is"
+assert_output_contains "Use --reset-config"
+assert_output_not_contains "Removed from"
+assert_called "set image"
+
+log_test "config k8s: --reset-config switches the args and removes the token"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_OWN_CONFIG"
+MOCK_K8S_ARGS='--config
+/etc/autoops/my_autoops_es.yml
+--set
+service::telemetry::logs::level="debug"'
+run_upgrade --version 9.4.9 --yes --reset-config
+assert_exit_code 0
+assert_output_contains "Configuration: switched from your file (/etc/autoops/my_autoops_es.yml) to the one inside the image (otel_samples/autoops_es.yml)"
+assert_called "\"args\":[\"--config\",\"otel_samples/autoops_es.yml\",\"--set\",\"service::telemetry::logs::level=\\\"debug\\\"\"]"
+assert_called "{\"name\":\"AUTOOPS_TOKEN\",\"\$patch\":\"delete\"}"
+assert_not_called "set image"
+
+log_test "config k8s: --reset-config still needs the API key"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER='arg=--config
+arg=/etc/autoops/my_autoops_es.yml
+env=AUTOOPS_TOKEN'
+run_upgrade --version 9.4.9 --yes --reset-config
+assert_exit_code 3
+assert_output_contains "ELASTIC_CLOUD_CONNECTED_MODE_API_KEY"
+assert_not_called " patch "
+
+log_test "config k8s: --reset-config stops when --config is not in the args"
+MOCK_K8S_DEPLOYMENTS="$K8S_PLAIN"
+MOCK_K8S_CONTAINER="$K8S_CONTAINER_OWN_CONFIG"
+MOCK_K8S_ARGS=''
+run_upgrade --version 9.4.9 --yes --reset-config
+assert_exit_code 3
+assert_output_contains "is not in its args"
+assert_not_called " patch "
+
+log_test "config: --reset-config cannot be combined with --rollback"
+run_upgrade --reset-config --rollback
+assert_exit_code 2
+
+log_test "token docker: unused variables are not carried over"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="$DOCKER_OLD"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --yes --settle-seconds 0
+assert_exit_code 0
+assert_output_contains "Removed environment variables: AUTOOPS_TOKEN AUTOOPS_TEMP_RESOURCE_ID"
+assert_output_contains "Configuration: the one inside the image (otel_samples/autoops_es.yml)"
+assert_output_not_contains "OLD-TOKEN-VALUE"
+assert_output_not_contains "TEMP-ID-VALUE"
+if [[ -f "$MOCK_ENV_COPY" ]] && ! grep -q -E '^(AUTOOPS_TOKEN|AUTOOPS_TEMP_RESOURCE_ID)=' "$MOCK_ENV_COPY" \
+  && grep -q '^ELASTIC_CLOUD_CONNECTED_MODE_API_KEY=' "$MOCK_ENV_COPY" && grep -q '^AUTOOPS_ES_URL=' "$MOCK_ENV_COPY"; then
+  log_pass "Env file has no token variables and keeps the others"
+else
+  log_fail "Env file should drop the token variables and keep the others"
+fi
+
+log_test "token docker: --dry-run shows the removal and changes nothing"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="$DOCKER_OLD"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --dry-run
+assert_exit_code 0
+assert_output_contains "Removed environment variables: AUTOOPS_TOKEN AUTOOPS_TEMP_RESOURCE_ID"
+assert_not_called "docker stop"
+assert_not_called "docker run"
+
+log_test "token docker: --keep-unused-env keeps them"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="$DOCKER_OLD"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --yes --settle-seconds 0 --keep-unused-env
+assert_exit_code 0
+assert_output_not_contains "Removed environment variables"
+if [[ -f "$MOCK_ENV_COPY" ]] && grep -q '^AUTOOPS_TOKEN=' "$MOCK_ENV_COPY"; then
+  log_pass "Env file keeps the token"
+else
+  log_fail "Env file should keep the token"
+fi
+
+log_test "token docker: nothing is removed for a version that still uses the token"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="$DOCKER_OLD"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.5.5 --yes --settle-seconds 0
+assert_exit_code 0
+assert_output_not_contains "Removed environment variables"
+if [[ -f "$MOCK_ENV_COPY" ]] && grep -q '^AUTOOPS_TOKEN=' "$MOCK_ENV_COPY"; then
+  log_pass "Env file keeps the token"
+else
+  log_fail "Env file should keep the token"
+fi
+
+log_test "token docker: a leftover token is removed when the version is already current"
+MOCK_DOCKER_PS="${DOCKER_PS//:9.2.0/:9.4.9}"
+MOCK_INSPECT="${DOCKER_OLD//wolfi:9.2.0/wolfi:9.4.9}"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --yes --settle-seconds 0
+assert_exit_code 0
+assert_output_contains "Image next: unchanged (already on 9.4.9)"
+assert_output_contains "Removed environment variables: AUTOOPS_TOKEN AUTOOPS_TEMP_RESOURCE_ID"
+assert_called "docker run"
+
+log_test "token docker: a downgrade to a token version without a token is refused"
+MOCK_DOCKER_PS="${DOCKER_PS//:9.2.0/:9.4.9}"
+MOCK_INSPECT="${DOCKER_INSPECT//wolfi:9.2.0/wolfi:9.4.9}"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.8 --allow-downgrade --yes --settle-seconds 0
+assert_exit_code 3
+assert_output_contains "New tokens are no longer issued"
+assert_not_called "docker stop"
+assert_not_called "docker run"
+
+log_test "config docker: your own configuration file is kept, with a warning, and so is the token"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="$DOCKER_OWN_CONFIG"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --yes --settle-seconds 0
+assert_exit_code 0
+assert_output_contains "Configuration: your own file (/etc/autoops/my_autoops_es.yml), kept as it is"
+assert_output_contains "Use --reset-config"
+assert_output_not_contains "Removed environment variables"
+assert_called "--config /etc/autoops/my_autoops_es.yml"
+if [[ -f "$MOCK_ENV_COPY" ]] && grep -q '^AUTOOPS_TOKEN=' "$MOCK_ENV_COPY"; then
+  log_pass "Env file keeps the token for the custom configuration"
+else
+  log_fail "Env file should keep the token for the custom configuration"
+fi
+
+log_test "config docker: --reset-config switches to the image's configuration and removes the token"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="$DOCKER_OWN_CONFIG"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --yes --settle-seconds 0 --reset-config
+assert_exit_code 0
+assert_output_contains "Configuration: switched from your file (/etc/autoops/my_autoops_es.yml) to the one inside the image (otel_samples/autoops_es.yml)"
+assert_output_contains "Removed environment variables: AUTOOPS_TOKEN AUTOOPS_TEMP_RESOURCE_ID"
+assert_called "--config otel_samples/autoops_es.yml"
+assert_not_called "--config /etc/autoops/my_autoops_es.yml"
+
+log_test "config docker: --reset-config stops when the container has no --config"
+MOCK_DOCKER_PS="$DOCKER_PS"
+MOCK_INSPECT="${DOCKER_INSPECT/cmd=--config
+cmd=otel_samples\/autoops_es.yml/cmd=run}"
+MOCK_IMAGE_INSPECT="$DOCKER_IMAGE_INSPECT"
+run_upgrade --version 9.4.9 --yes --settle-seconds 0 --reset-config
+assert_exit_code 3
+assert_output_contains "has no --config"
+assert_not_called "docker stop"
 
 # ---------------------------
 # Summary

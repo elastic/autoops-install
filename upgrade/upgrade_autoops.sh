@@ -44,6 +44,8 @@ ASSUME_YES=false
 ALLOW_DOWNGRADE=false
 PULL=true
 APPLY_DEFAULTS=true    # bring in the recommended settings that are missing
+KEEP_UNUSED_ENV=false  # keep variables the new version no longer reads
+RESET_CONFIG=false     # switch from your own configuration file to the image's
 MEMORY_LIMIT=""        # set by --memory-limit, for example 512Mi
 GOMEMLIMIT_PERCENT=80  # GOMEMLIMIT as a share of the memory limit
 TIMEOUT_SECONDS=300    # k8s rollout timeout
@@ -88,6 +90,10 @@ General:
   --no-defaults           Change the version only; do not add recommended settings
   --memory-limit <size>   Set this memory limit on the agent, for example 512Mi or 1Gi.
                           GOMEMLIMIT is then set to ${GOMEMLIMIT_PERCENT}% of it, unless you set one yourself.
+  --keep-unused-env       Keep AUTOOPS_TOKEN and AUTOOPS_TEMP_RESOURCE_ID on the agent even
+                          when the new version no longer reads them
+  --reset-config          The agent runs a configuration file of your own: switch it to the
+                          one inside the new image (otel_samples/autoops_es.yml)
   -h, --help              Show this help
 
 Kubernetes:
@@ -171,7 +177,53 @@ needs_api_key() {
 }
 
 API_KEY_VAR="ELASTIC_CLOUD_CONNECTED_MODE_API_KEY"
+TOKEN_VAR="AUTOOPS_TOKEN"
 STOCK_CONFIG="otel_samples/autoops_es"
+STOCK_CONFIG_FILE="otel_samples/autoops_es.yml"
+
+# Variables that only the token-based configuration reads. A version that
+# authenticates with the API key ignores them, so an upgrade to one removes them.
+UNUSED_VARS=("$TOKEN_VAR" "AUTOOPS_TEMP_RESOURCE_ID")
+
+# config_arg <argument>...: prints the file given with the first --config.
+config_arg() {
+  while [[ $# -gt 0 ]]; do
+    case "$1" in
+      --config) [[ $# -ge 2 ]] && echo "$2"; return 0;;
+      --config=*) echo "${1#--config=}"; return 0;;
+    esac
+    shift
+  done
+}
+
+# json_string <text>: prints the text as a JSON string.
+json_string() {
+  local s="$1"
+  s="${s//\\/\\\\}"
+  s="${s//\"/\\\"}"
+  printf '"%s"' "$s"
+}
+
+# print_config_plan <state> <file> [old file]: the plan line about the configuration.
+#   state: image (the image's own), reset (switched to it), own (your file), default (no --config)
+print_config_plan() {
+  case "$1" in
+    image)
+      log "  Configuration: the one inside the image (${2}). Version ${VERSION} brings its own copy." ;;
+    reset)
+      log "  Configuration: switched from your file (${3}) to the one inside the image (${2})."
+      log "    Settings you made in your file are not carried over." ;;
+    own)
+      log "  Configuration: your own file (${2}), kept as it is. The upgrade does not update it."
+      if needs_api_key "$VERSION"; then
+        log "    A copy of an older version still sends 'AutoOpsToken' and the ${TOKEN_VAR} fields,"
+        log "    so ${UNUSED_VARS[*]} are kept for it."
+        log "    Use --reset-config to switch to the configuration inside the image."
+      fi ;;
+    *)
+      log "  Configuration: the image's default command." ;;
+  esac
+}
 
 # quantity_to_bytes <size>: prints a memory size such as 400Mi, 1Gi, 512M or
 # 1073741824 in bytes. Fails for forms it does not know (for example 1.5Gi).
@@ -257,6 +309,8 @@ while [[ "$#" -gt 0 ]]; do
     --container) need_value "$@"; CONTAINER="$2"; shift 2;;
     --no-pull) PULL=false; shift;;
     --no-defaults) APPLY_DEFAULTS=false; shift;;
+    --keep-unused-env) KEEP_UNUSED_ENV=true; shift;;
+    --reset-config) RESET_CONFIG=true; shift;;
     --memory-limit) need_value "$@"; MEMORY_LIMIT="$2"; shift 2;;
     --settle-seconds) need_value "$@"; SETTLE_SECONDS="$2"; shift 2;;
     -h|--help) usage; exit "$EXIT_OK";;
@@ -294,6 +348,11 @@ fi
 
 if [[ -n "$MEMORY_LIMIT" && "$ROLLBACK" == true ]]; then
   err "--memory-limit cannot be combined with --rollback"
+  exit "$EXIT_USAGE"
+fi
+
+if [[ "$RESET_CONFIG" == true && "$ROLLBACK" == true ]]; then
+  err "--reset-config cannot be combined with --rollback"
   exit "$EXIT_USAGE"
 fi
 
@@ -490,21 +549,62 @@ k8s_gomemlimit() {
   "${KUBECTL[@]}" --namespace "$1" get deployment "$2" --request-timeout=15s -o "jsonpath=${template}" 2>/dev/null || true
 }
 
+# k8s_args <namespace> <deployment> <container>: prints the container's args, one per line.
+K8S_ARGS_TEMPLATE='{range .spec.template.spec.containers[?(@.name=="%s")].args[*]}{@}{"\n"}{end}'
+k8s_args() {
+  local template
+  # shellcheck disable=SC2059 # the template is the format string
+  template="$(printf "$K8S_ARGS_TEMPLATE" "$3")"
+  "${KUBECTL[@]}" --namespace "$1" get deployment "$2" --request-timeout=15s -o "jsonpath=${template}" 2>/dev/null
+}
+
+K8S_PRE_CONFIG=""       # image | reset | own | unknown
+K8S_PRE_CONFIG_FILE=""  # the file given with --config
+K8S_PRE_REMOVE=()       # variable names to remove from the container
+
 # k8s_preflight <namespace> <deployment> <container> <new image>: exits when the
-# container's kept settings would not work with the new version.
+# container's kept settings would not work with the new version. Sets K8S_PRE_*.
 k8s_preflight() {
-  local ns="$1" name="$2" container="$3" new_image="$4" template info args wrong right
+  local ns="$1" name="$2" container="$3" new_image="$4" template info args envs wrong right v
+  local arg_list=()
+  K8S_PRE_CONFIG="unknown"
+  K8S_PRE_CONFIG_FILE=""
+  K8S_PRE_REMOVE=()
   # shellcheck disable=SC2059 # the template is the format string
   template="$(printf "$K8S_CONTAINER_TEMPLATE" "$container")"
 
   if ! info="$("${KUBECTL[@]}" --namespace "$ns" get deployment "$name" --request-timeout=15s -o "jsonpath=${template}" 2>/dev/null)"; then
     warn "The arguments and environment of container ${container} could not be read, so they were not checked against version ${VERSION}."
+    if [[ "$RESET_CONFIG" == true ]]; then
+      err "--reset-config needs the container's arguments. Nothing was changed."
+      exit "$EXIT_FAILED"
+    fi
     return 0
   fi
 
   args="$(field "$info" arg)"
+  envs="$(field "$info" env)"
+  while IFS= read -r v; do
+    [[ -n "$v" ]] && arg_list+=("$v")
+  done <<<"$args"
+  K8S_PRE_CONFIG_FILE="$(config_arg ${arg_list[@]+"${arg_list[@]}"})"
+
   # The checks below are about the agent's own configuration. A custom one is left alone.
-  [[ "$args" == *"$STOCK_CONFIG"* ]] || return 0
+  if [[ "$args" == *"$STOCK_CONFIG"* ]]; then
+    K8S_PRE_CONFIG="image"
+    if [[ "$RESET_CONFIG" == true ]]; then
+      warn "--reset-config: container ${container} already runs the configuration inside the image."
+    fi
+  elif [[ "$RESET_CONFIG" == true ]]; then
+    if [[ -z "$K8S_PRE_CONFIG_FILE" ]]; then
+      err "--reset-config: container ${container} has no --config argument to switch. Nothing was changed."
+      exit "$EXIT_MANUAL"
+    fi
+    K8S_PRE_CONFIG="reset"
+  else
+    K8S_PRE_CONFIG="own"
+    return 0
+  fi
 
   right="$(exporter_name "$VERSION")"
   if [[ "$right" == "otlp_http" ]]; then wrong="otlphttp"; else wrong="otlp_http"; fi
@@ -528,6 +628,21 @@ k8s_preflight() {
     err "(see k8s/autoops_agent_deployment.yaml in this repository), then run this script again."
     exit "$EXIT_MANUAL"
   fi
+
+  if ! needs_api_key "$VERSION" && [[ -n "$IMG_TAG" ]] && needs_api_key "$IMG_TAG" \
+    && [[ -z "$(field "$info" envfrom)" ]] && ! grep -Fxq -- "$TOKEN_VAR" <<<"$envs"; then
+    err "Version ${VERSION} authenticates to AutoOps with ${TOKEN_VAR}, and container ${container} does not set it."
+    err "New tokens are no longer issued, so this version cannot send data from this install."
+    err "Nothing was changed. Pick a version that uses ${API_KEY_VAR}: 9.4.9 or later in 9.4, or 9.5.6 or later."
+    exit "$EXIT_MANUAL"
+  fi
+
+  if needs_api_key "$VERSION" && [[ "$KEEP_UNUSED_ENV" == false ]]; then
+    for v in "${UNUSED_VARS[@]}"; do
+      grep -Fxq -- "$v" <<<"$envs" && K8S_PRE_REMOVE+=("$v")
+    done
+  fi
+  return 0
 }
 
 k8s_run() {
@@ -585,7 +700,8 @@ k8s_run() {
   new_image="${IMG_REPO}:${VERSION}"
   k8s_preflight "$ns" "$name" "$K8S_PICKED_NAME" "$new_image"
 
-  local limit_bytes="" has_gomemlimit=false current_gomemlimit="" patch
+  local limit_bytes="" has_gomemlimit=false current_gomemlimit="" patch env_patch="" args_patch="" v sep
+  local new_args=()
   if [[ -n "$K8S_PICKED_LIMIT" ]] && ! limit_bytes="$(quantity_to_bytes "$K8S_PICKED_LIMIT")"; then
     warn "The memory limit '${K8S_PICKED_LIMIT}' is in a form this script does not read, so GOMEMLIMIT is not derived from it."
     limit_bytes=""
@@ -596,7 +712,32 @@ k8s_run() {
   fi
   plan_defaults "$limit_bytes" "$K8S_PICKED_LIMIT" "$has_gomemlimit" "$current_gomemlimit"
 
-  if [[ "$SAME_VERSION" == true ]] && ! defaults_pending; then
+  if [[ "$K8S_PRE_CONFIG" == "reset" ]]; then
+    # The args list is replaced as a whole, so the other arguments are kept in place.
+    if ! patch="$(k8s_args "$ns" "$name" "$K8S_PICKED_NAME")"; then
+      err "The arguments of container ${K8S_PICKED_NAME} could not be read. Nothing was changed."
+      exit "$EXIT_FAILED"
+    fi
+    sep=""
+    while IFS= read -r v; do
+      [[ -z "$v" ]] && continue
+      if [[ "$v" == "$K8S_PRE_CONFIG_FILE" ]]; then
+        v="$STOCK_CONFIG_FILE"
+      elif [[ "$v" == "--config=${K8S_PRE_CONFIG_FILE}" ]]; then
+        v="--config=${STOCK_CONFIG_FILE}"
+      fi
+      new_args+=("$v")
+      args_patch+="${sep}$(json_string "$v")"
+      sep=","
+    done <<<"$patch"
+    if [[ " ${new_args[*]-} " != *"${STOCK_CONFIG_FILE}"* ]]; then
+      err "--reset-config: the --config of container ${K8S_PICKED_NAME} is not in its args (it may be in its command)."
+      err "Nothing was changed. Change it by hand: kubectl --namespace ${ns} edit deployment ${name}"
+      exit "$EXIT_MANUAL"
+    fi
+  fi
+
+  if [[ "$SAME_VERSION" == true && ${#K8S_PRE_REMOVE[@]} -eq 0 && "$K8S_PRE_CONFIG" != "reset" ]] && ! defaults_pending; then
     log "The agent is already on version ${VERSION}. Nothing to do."
     exit "$EXIT_NOTHING_TO_DO"
   fi
@@ -611,6 +752,15 @@ k8s_run() {
     log "  Image next: ${new_image}"
   fi
   print_defaults
+  case "$K8S_PRE_CONFIG" in
+    image) print_config_plan image "${K8S_PRE_CONFIG_FILE:-$STOCK_CONFIG_FILE}" ;;
+    reset) print_config_plan reset "$STOCK_CONFIG_FILE" "$K8S_PRE_CONFIG_FILE" ;;
+    own) if [[ -n "$K8S_PRE_CONFIG_FILE" ]]; then print_config_plan own "$K8S_PRE_CONFIG_FILE"; else print_config_plan default; fi ;;
+  esac
+  if [[ ${#K8S_PRE_REMOVE[@]} -gt 0 ]]; then
+    log "  Removed from the container's environment: ${K8S_PRE_REMOVE[*]}"
+    log "    Version ${VERSION} does not read them. Keep them with --keep-unused-env."
+  fi
   log "  Kept as is: the Secret, the other environment variables, volumes and every other setting."
   log "  Only this one container is changed; the manifest is not re-applied."
   log "  If the new version does not become ready within ${TIMEOUT_SECONDS}s, the previous one is restored."
@@ -623,12 +773,21 @@ k8s_run() {
 
   confirm "Upgrade Deployment ${name} in namespace ${ns} to ${VERSION}?"
 
-  if defaults_pending; then
+  if defaults_pending || [[ ${#K8S_PRE_REMOVE[@]} -gt 0 || -n "$args_patch" ]]; then
     # One patch for the image and the settings, so there is one rollout and one
     # revision to undo. Containers and env entries are merged by name.
     patch="{\"name\":\"${K8S_PICKED_NAME}\",\"image\":\"${new_image}\""
     if [[ -n "$DEFAULTS_NEW_GOMEMLIMIT" ]]; then
-      patch+=",\"env\":[{\"name\":\"GOMEMLIMIT\",\"value\":\"${DEFAULTS_NEW_GOMEMLIMIT}\"}]"
+      env_patch="{\"name\":\"GOMEMLIMIT\",\"value\":\"${DEFAULTS_NEW_GOMEMLIMIT}\"}"
+    fi
+    for v in ${K8S_PRE_REMOVE[@]+"${K8S_PRE_REMOVE[@]}"}; do
+      env_patch+="${env_patch:+,}{\"name\":\"${v}\",\"\$patch\":\"delete\"}"
+    done
+    if [[ -n "$env_patch" ]]; then
+      patch+=",\"env\":[${env_patch}]"
+    fi
+    if [[ -n "$args_patch" ]]; then
+      patch+=",\"args\":[${args_patch}]"
     fi
     if [[ -n "$DEFAULTS_NEW_LIMIT" ]]; then
       patch+=",\"resources\":{\"limits\":{\"memory\":\"${DEFAULTS_NEW_LIMIT}\"},\"requests\":{\"memory\":\"${DEFAULTS_NEW_LIMIT}\"}}"
@@ -659,6 +818,10 @@ k8s_run() {
     log "Updated the settings of Deployment ${name} (version ${VERSION})."
   else
     log "Upgraded Deployment ${name} to ${VERSION}."
+  fi
+  if [[ ${#K8S_PRE_REMOVE[@]} -gt 0 ]]; then
+    log "Removed from the container: ${K8S_PRE_REMOVE[*]}. Their values are still in the Secret they came from;"
+    log "remove those keys from the Secret once you no longer need to roll back."
   fi
   log "Logs:     kubectl --namespace ${ns} logs deployment/${name} --container ${K8S_PICKED_NAME} --tail 50"
   log "Rollback: $0 --target k8s --namespace ${ns} --deployment ${name} --rollback"
@@ -801,6 +964,7 @@ runtime_run() {
   local run_args=() cmd_args=() host_ip host_port container_port
   local type source target readonly mount memory_bytes has_gomemlimit=false
   local has_api_key=false stock_config=false wrong right renamed=0 i
+  local old_tag config_file="" config_state="default" v removed=()
 
   RUNTIME="$2"
   name="${name#/}"
@@ -820,6 +984,7 @@ runtime_run() {
   old_image="$(first_field "$info" image)"
   was_running="$(first_field "$info" running)"
   split_image "$old_image"
+  old_tag="$IMG_TAG"
   check_version_change "$IMG_TAG"
   new_image="${IMG_REPO}:${VERSION}"
 
@@ -872,11 +1037,6 @@ runtime_run() {
       ENV_COUNT=$((ENV_COUNT + 1))
     fi
     printf 'GOMEMLIMIT=%s\n' "$DEFAULTS_NEW_GOMEMLIMIT" >>"$ENV_FILE"
-  fi
-
-  if [[ "$SAME_VERSION" == true ]] && ! defaults_pending; then
-    log "The agent is already on version ${VERSION}. Nothing to do."
-    exit "$EXIT_NOTHING_TO_DO"
   fi
 
   run_args=(run --detach --name "$name" --env-file "$ENV_FILE")
@@ -955,6 +1115,29 @@ runtime_run() {
   for value in ${cmd_args[@]+"${cmd_args[@]}"}; do
     [[ "$value" == *"$STOCK_CONFIG"* ]] && stock_config=true
   done
+  config_file="$(config_arg ${cmd_args[@]+"${cmd_args[@]}"})"
+  if [[ "$stock_config" == true ]]; then
+    config_state="image"
+    if [[ "$RESET_CONFIG" == true ]]; then
+      warn "--reset-config: container ${name} already runs the configuration inside the image."
+    fi
+  elif [[ "$RESET_CONFIG" == true ]]; then
+    if [[ -z "$config_file" ]]; then
+      err "--reset-config: container ${name} has no --config in its command to switch. Nothing was changed."
+      exit "$EXIT_MANUAL"
+    fi
+    for i in "${!cmd_args[@]}"; do
+      if [[ "${cmd_args[$i]}" == "$config_file" ]]; then
+        cmd_args[i]="$STOCK_CONFIG_FILE"
+      elif [[ "${cmd_args[$i]}" == "--config=${config_file}" ]]; then
+        cmd_args[i]="--config=${STOCK_CONFIG_FILE}"
+      fi
+    done
+    stock_config=true
+    config_state="reset"
+  elif [[ -n "$config_file" ]]; then
+    config_state="own"
+  fi
   if [[ "$stock_config" == true ]]; then
     right="$(exporter_name "$VERSION")"
     if [[ "$right" == "otlp_http" ]]; then wrong="otlphttp"; else wrong="otlp_http"; fi
@@ -976,6 +1159,32 @@ runtime_run() {
       fi
       exit "$EXIT_MANUAL"
     fi
+
+    if ! needs_api_key "$VERSION" && [[ -n "$old_tag" ]] && needs_api_key "$old_tag" \
+      && ! grep -q "^${TOKEN_VAR}=" "$ENV_FILE"; then
+      err "Version ${VERSION} authenticates to AutoOps with ${TOKEN_VAR}, and container ${name} does not set it."
+      err "New tokens are no longer issued, so this version cannot send data from this install."
+      err "Nothing was changed. Pick a version that uses ${API_KEY_VAR}: 9.4.9 or later in 9.4, or 9.5.6 or later."
+      exit "$EXIT_MANUAL"
+    fi
+
+    # Variables that only the token-based configuration reads are not carried over.
+    if needs_api_key "$VERSION" && [[ "$KEEP_UNUSED_ENV" == false ]]; then
+      for v in "${UNUSED_VARS[@]}"; do
+        if grep -q "^${v}=" "$ENV_FILE"; then
+          (umask 077 && grep -v "^${v}=" "$ENV_FILE" >"${ENV_FILE}.new" || true)
+          mv "${ENV_FILE}.new" "$ENV_FILE"
+          removed+=("$v")
+          env_names="${env_names/"${v} "/}"
+          ENV_COUNT=$((ENV_COUNT - 1))
+        fi
+      done
+    fi
+  fi
+
+  if [[ "$SAME_VERSION" == true && ${#removed[@]} -eq 0 && "$config_state" != "reset" ]] && ! defaults_pending; then
+    log "The agent is already on version ${VERSION}. Nothing to do."
+    exit "$EXIT_NOTHING_TO_DO"
   fi
 
   run_args+=("$new_image")
@@ -990,7 +1199,17 @@ runtime_run() {
     log "  Image next: ${new_image}"
   fi
   print_defaults
+  case "$config_state" in
+    image) print_config_plan image "${config_file:-$STOCK_CONFIG_FILE}" ;;
+    reset) print_config_plan reset "$STOCK_CONFIG_FILE" "$config_file" ;;
+    own) print_config_plan own "$config_file" ;;
+    *) print_config_plan default ;;
+  esac
   log "  Kept environment variables (values not shown): ${env_names:-none}"
+  if [[ ${#removed[@]} -gt 0 ]]; then
+    log "  Removed environment variables: ${removed[*]}"
+    log "    Version ${VERSION} does not read them. Keep them with --keep-unused-env."
+  fi
   log "  The current container is stopped and kept as ${backup}, so it can be restored."
   if container_exists "$backup"; then
     log "  An older backup container named ${backup} exists and will be removed first."
