@@ -13,7 +13,6 @@ Use the `k8s/autoops_agent_deployment.yaml` deployment configuration to install 
 | `autoops-otel-endpoint` | No  | The URL where OTel data is delivered for AutoOps. |
 | `ccm-api-key` | No  | The Elastic Cloud API Key that allows the cluster to be registered. |
 | `ccm-api-url` | Yes | The Elastic Cloud endpoint that allows the cluster to be registered. |
-| `temp-resource-id` | No | The ID used to allow the wizard to recognize when the resource has been added. |
 | `autoops-es-url` | No | The Elasticsearch endpoint to fetch data from Elasticsearch. |
 | `es-username` | Yes | The Elasticsearch username used to fetch data from Elasticsearch. Requires password. |
 | `es-password` | Yes | The Elasticsearch password used to fetch data from Elasticsearch. Requires username. |
@@ -57,12 +56,12 @@ Use the `install_autoops.sh` script in order to install a new agent on your Linu
 | `otel-endpoint` | No  | The URL where OTel data is delivered for AutoOps. |
 | `ccm-api-key` | No  | The Elastic Cloud API Key that allows the cluster to be registered. |
 | `ccm-api-url` | Yes | The Elastic Cloud endpoint that allows the cluster to be registered. |
-| `temp-resource-id` | No | The ID used to allow the wizard to recognize when the resource has been added. |
 | `es-endpoint` | No | The Elasticsearch endpoint to fetch data from Elasticsearch. |
 | `es-username` | Yes | The Elasticsearch username used to fetch data from Elasticsearch. Requires password. |
 | `es-password` | Yes | The Elasticsearch password used to fetch data from Elasticsearch. Requires username. |
 | `es-api-key` | Yes | The Elasticsearch API Key used to fetch data from Elasticsearch. Cannot be suppled with username or password. |
 | `version` | Yes | Allows the version of the Elastic Agent to be overridden. Has to be 9.1.4 or later. **Note**: does **not** need to match the Elastic Stack version and this should not be used unless requested. |
+| `reinstall` | Yes | Replaces an Elastic Agent that is already installed. Takes no value. See [Upgrading or re-installing on Linux](#upgrading-or-re-installing-on-linux). |
 
 ### Installation with Elasticsearch Basic Auth (Username / Password)
 
@@ -71,7 +70,6 @@ Use the `install_autoops.sh` script in order to install a new agent on your Linu
   --otel-endpoint "<Provided by AutoOps installation wizard>" \
   --ccm-api-key "<Provided by AutoOps installation wizard>" \
   --ccm-api-url "<Provided by AutoOps installation wizard if needed>" \
-  --temp-resource-id "<Provided by AutoOps installation wizard>" \
   --es-endpoint "<your-es-url>" \
   --es-username "<your-es-user>" \
   --es-password "<your-es-pass>"
@@ -84,10 +82,27 @@ Use the `install_autoops.sh` script in order to install a new agent on your Linu
   --otel-endpoint "<Provided by AutoOps installation wizard>" \
   --ccm-api-key "<Provided by AutoOps installation wizard>" \
   --ccm-api-url "<Provided by AutoOps installation wizard if needed>" \
-  --temp-resource-id "<Provided by AutoOps installation wizard>" \
   --es-endpoint "<your-es-url>" \
   --es-api-key "<your-es-api-key>"
 ```
+
+### Upgrading or re-installing on Linux
+
+When an Elastic Agent is already installed, `install_autoops.sh` stops and changes nothing. To move to a newer version, run the same command again with the new `--version` and add `--reinstall`:
+
+```sh
+./install_autoops.sh \
+  --version "<new version>" \
+  --reinstall \
+  --otel-endpoint "<Provided by AutoOps installation wizard>" \
+  --ccm-api-key "<Provided by AutoOps installation wizard>" \
+  --es-endpoint "<your-es-url>" \
+  --es-api-key "<your-es-api-key>"
+```
+
+`--reinstall` removes the installed agent and installs a fresh one. The new agent gets the configuration file of the new version, and the environment file is written again from the parameters you pass, so an old `AUTOOPS_TOKEN` is gone afterwards. Pass all your parameters again; nothing is carried over from the old install.
+
+> **Warning**: `--reinstall` removes whatever Elastic Agent is installed on the machine, also one that is managed by Fleet or used for something other than AutoOps. There is no automatic way back to the previous version.
 
 # Upgrading an installed agent
 
@@ -99,7 +114,7 @@ Use `upgrade/upgrade_autoops.sh` to move an installed agent to a newer version w
 | Docker / Podman | Recreates the container on the new image with the same environment, command, restart policy, memory and CPU limits, network, user, volumes, `--add-host` entries and published ports. The old container is kept as `<name>.autoops-backup`. |
 | ECK (`AutoOpsAgentPolicy`) | Changes nothing. Prints the `kubectl patch` command that sets `spec.version`. |
 | Helm | Changes nothing. Prints the `helm upgrade` command to use. |
-| Linux service | Not supported yet. Re-run `linux/install_autoops.sh` with the new `--version`. |
+| Linux service | Not supported yet. Re-run `linux/install_autoops.sh` with the new `--version` and `--reinstall`, see [Upgrading or re-installing on Linux](#upgrading-or-re-installing-on-linux). |
 
 The script never prints secret values: environment variables are listed by name only.
 

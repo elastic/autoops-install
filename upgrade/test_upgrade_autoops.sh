@@ -359,6 +359,7 @@ MOCK_K8S_DEPLOYMENTS="$K8S_UNRELATED"
 run_upgrade --version 9.4.9 --yes
 if [[ -f /etc/systemd/system/elastic-agent.service.d/autoops-env.conf ]]; then
   assert_exit_code 3
+  assert_output_contains "--reinstall"
 else
   assert_exit_code 4
   assert_output_contains "No AutoOps agent install was found"

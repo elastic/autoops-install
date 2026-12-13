@@ -14,6 +14,9 @@
 #   --es-endpoint https://es-url.co:9200 \
 #   --es-username myuser \
 #   --es-password mypass
+#
+# When an Elastic Agent is already installed, the script stops without changing
+# anything. Add --reinstall to replace it with the given version.
 
 # ---------------------------
 # Configurable defaults
@@ -21,6 +24,8 @@
 DOWNLOAD_URL="https://artifacts.elastic.co/downloads/beats/elastic-agent"
 VERSION="9.4.9"
 DO_NOT_DELETE=false
+REINSTALL=false
+INSTALL_DIR="${AUTOOPS_INSTALL_DIR:-/opt/Elastic/Agent}"
 CACHE_DIR="${AUTOOPS_CACHE_DIR:-$HOME/.cache/elastic-agent-installer}"
 ELASTIC_CLOUD_CONNECTED_MODE_API_URL=""
 
@@ -50,6 +55,7 @@ while [[ "$#" -gt 0 ]]; do
     --download-url) DOWNLOAD_URL="$2"; shift 2;;
     --cache-dir) CACHE_DIR="$2"; shift 2;;
     --do-not-delete) DO_NOT_DELETE=true; shift;;
+    --reinstall) REINSTALL=true; shift;;
     *) echo "Unknown parameter: $1"; exit 1;;
   esac
 done
@@ -69,6 +75,25 @@ elif [[ -n "$AUTOOPS_ES_API_KEY" && ( -n "$AUTOOPS_ES_USERNAME" || -n "$AUTOOPS_
   echo "Error: --es-api-key cannot be combined with --es-username/--es-password"; exit 1
 elif [[ ( -n "$AUTOOPS_ES_USERNAME" && -z "$AUTOOPS_ES_PASSWORD" ) || ( -z "$AUTOOPS_ES_USERNAME" && -n "$AUTOOPS_ES_PASSWORD" ) ]]; then
   echo "Error: --es-username and --es-password must be provided together"; exit 1
+fi
+
+# ---------------------------
+# Existing install
+# ---------------------------
+# "elastic-agent install" refuses to run over an existing install. Stop here,
+# before anything is downloaded or changed, unless --reinstall was given.
+ALREADY_INSTALLED=false
+if [[ -d "$INSTALL_DIR" ]] || command -v elastic-agent >/dev/null 2>&1; then
+  ALREADY_INSTALLED=true
+fi
+
+if [[ "$ALREADY_INSTALLED" == true && "$REINSTALL" == false ]]; then
+  echo "Error: an Elastic Agent is already installed (${INSTALL_DIR}). Nothing was changed."
+  echo "To replace it with version ${VERSION}, run the same command again with --reinstall."
+  echo "--reinstall removes the installed agent first, also one that is managed by Fleet"
+  echo "or used for something other than AutoOps, and installs a fresh one with the"
+  echo "configuration of version ${VERSION}."
+  exit 1
 fi
 
 # ---------------------------
@@ -160,8 +185,21 @@ cp ./otel_samples/autoops_es.yml elastic-agent.yml
 # ---------------------------
 # Install agent
 # ---------------------------
-echo "Installing Elastic Agent…"
-sudo ./elastic-agent install --non-interactive
+INSTALL_ARGS=(install --non-interactive)
+if [[ "$ALREADY_INSTALLED" == true ]]; then
+  echo "Replacing the installed Elastic Agent with version ${VERSION}…"
+  INSTALL_ARGS+=(--force)
+else
+  echo "Installing Elastic Agent…"
+fi
+
+if ! sudo ./elastic-agent "${INSTALL_ARGS[@]}"; then
+  echo "Error: the Elastic Agent installation failed. The environment file and the service were not changed."
+  if [[ "$ALREADY_INSTALLED" == true ]]; then
+    echo "The previous agent may already have been removed. Check with: sudo systemctl status elastic-agent"
+  fi
+  exit 1
+fi
 
 # ---------------------------
 # Systemd env injection

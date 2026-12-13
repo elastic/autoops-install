@@ -1329,7 +1329,8 @@ if [[ ${#FOUND_SUMMARY[@]} -eq 0 ]]; then
   if [[ "$TARGET" == "auto" ]] && linux_service_installed; then
     log "Found a Linux service install (elastic-agent systemd service)."
     log "This script does not upgrade Linux service installs yet."
-    log "For now, re-run linux/install_autoops.sh with the new --version and your original parameters."
+    log "For now, re-run linux/install_autoops.sh with the new --version, your parameters and --reinstall."
+    log "The --token and --temp-resource-id parameters are no longer used; leave them out."
     exit "$EXIT_MANUAL"
   fi
   err "No AutoOps agent install was found."
