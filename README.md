@@ -22,7 +22,6 @@ Use the `k8s/autoops_agent_deployment.yaml` deployment configuration to install 
 
 ```sh
 kubectl create secret generic autoops-secret \
-  --from-literal=temp-resource-id="<Provided by AutoOps installation wizard>" \
   --from-literal=autoops-otel-url="<Provided by AutoOps installation wizard>" \
   --from-literal=cloud-connected-mode-api-key="<Provided by AutoOps installation wizard>" \
   --from-literal=cloud-connected-mode-api-url="<Provided by AutoOps installation wizard if needed>" \
@@ -36,7 +35,6 @@ kubectl apply -f https://raw.githubusercontent.com/elastic/autoops-install/main/
 
 ```sh
 kubectl create secret generic autoops-secret \
-  --from-literal=temp-resource-id="<Provided by AutoOps installation wizard>" \
   --from-literal=autoops-otel-url="<Provided by AutoOps installation wizard>" \
   --from-literal=cloud-connected-mode-api-key="<Provided by AutoOps installation wizard>" \
   --from-literal=cloud-connected-mode-api-url="<Provided by AutoOps installation wizard if needed>" \
@@ -44,6 +42,18 @@ kubectl create secret generic autoops-secret \
   --from-literal=es-api-key="<your-es-api-key>" && \
 kubectl apply -f https://raw.githubusercontent.com/elastic/autoops-install/main/k8s/autoops_agent_deployment.yaml
 ```
+
+### Upgrading or re-installing on Kubernetes
+
+The commands above are for a first install. On a cluster that already has the agent, `kubectl create secret` fails because `autoops-secret` exists, and the manifest is then not applied. The running agent is not changed.
+
+To move an existing agent to a newer version, either use [`upgrade/upgrade_autoops.sh`](#upgrading-an-installed-agent), which keeps your own changes to the Deployment, or apply the manifest alone:
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/elastic/autoops-install/main/k8s/autoops_agent_deployment.yaml
+```
+
+The existing Secret is kept and still works. Keys the new version does not read, such as `autoops-token` and `temp-resource-id`, are ignored.
 
 # Linux Installation
 
