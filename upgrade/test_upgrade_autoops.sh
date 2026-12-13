@@ -123,6 +123,13 @@ trap 'rm -rf "$MOCK_DIR"' EXIT
 cat >"${MOCK_BIN}/kubectl" <<'EOF'
 #!/usr/bin/env bash
 echo "kubectl $*" >>"$MOCK_LOG"
+# Like the real kubectl: a jsonpath with a line break inside a quoted string is an error.
+for mock_arg in "$@"; do
+  if [[ "$mock_arg" == jsonpath=*$'\n'* ]]; then
+    echo "error: error parsing jsonpath, unterminated quoted string" >&2
+    exit 1
+  fi
+done
 case " $* " in
   *" get deployments "*)
     [[ "${MOCK_K8S_UNREACHABLE:-}" == "1" ]] && exit 1

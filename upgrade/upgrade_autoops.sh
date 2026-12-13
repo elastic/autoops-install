@@ -544,8 +544,9 @@ K8S_CONTAINER_TEMPLATE='{range .spec.template.spec.containers[?(@.name=="%s")]}{
 K8S_GOMEMLIMIT_TEMPLATE='{.spec.template.spec.containers[?(@.name=="%s")].env[?(@.name=="GOMEMLIMIT")].value}'
 k8s_gomemlimit() {
   local template
-  # shellcheck disable=SC2059 # the template is the format string
-  template="$(printf "$K8S_GOMEMLIMIT_TEMPLATE" "$3")"
+  # Plain substitution, not printf: printf would turn the template's \n into a real
+  # line break, which kubectl rejects.
+  template="${K8S_GOMEMLIMIT_TEMPLATE/\%s/$3}"
   "${KUBECTL[@]}" --namespace "$1" get deployment "$2" --request-timeout=15s -o "jsonpath=${template}" 2>/dev/null || true
 }
 
@@ -553,8 +554,9 @@ k8s_gomemlimit() {
 K8S_ARGS_TEMPLATE='{range .spec.template.spec.containers[?(@.name=="%s")].args[*]}{@}{"\n"}{end}'
 k8s_args() {
   local template
-  # shellcheck disable=SC2059 # the template is the format string
-  template="$(printf "$K8S_ARGS_TEMPLATE" "$3")"
+  # Plain substitution, not printf: printf would turn the template's \n into a real
+  # line break, which kubectl rejects.
+  template="${K8S_ARGS_TEMPLATE/\%s/$3}"
   "${KUBECTL[@]}" --namespace "$1" get deployment "$2" --request-timeout=15s -o "jsonpath=${template}" 2>/dev/null
 }
 
@@ -570,8 +572,9 @@ k8s_preflight() {
   K8S_PRE_CONFIG="unknown"
   K8S_PRE_CONFIG_FILE=""
   K8S_PRE_REMOVE=()
-  # shellcheck disable=SC2059 # the template is the format string
-  template="$(printf "$K8S_CONTAINER_TEMPLATE" "$container")"
+  # Plain substitution, not printf: printf would turn the template's \n into a real
+  # line break, which kubectl rejects.
+  template="${K8S_CONTAINER_TEMPLATE/\%s/$container}"
 
   if ! info="$("${KUBECTL[@]}" --namespace "$ns" get deployment "$name" --request-timeout=15s -o "jsonpath=${template}" 2>/dev/null)"; then
     warn "The arguments and environment of container ${container} could not be read, so they were not checked against version ${VERSION}."
