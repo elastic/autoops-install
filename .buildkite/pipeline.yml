@@ -12,3 +12,10 @@ steps:
       provider: "gcp"
       imagePrefix: "core-ubuntu-2204"
       machineType: "n2-standard-2" # small!
+
+  - label: ":bash: Test install_autoops.sh"
+    command: "./linux/test_install_autoops.sh"
+    agents:
+      provider: "gcp"
+      imagePrefix: "core-ubuntu-2204"
+      machineType: "n2-standard-2" # small!

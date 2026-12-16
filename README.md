@@ -13,7 +13,6 @@ Use the `k8s/autoops_agent_deployment.yaml` deployment configuration to install 
 | `autoops-otel-endpoint` | No  | The URL where OTel data is delivered for AutoOps. |
 | `ccm-api-key` | No  | The Elastic Cloud API Key that allows the cluster to be registered. |
 | `ccm-api-url` | Yes | The Elastic Cloud endpoint that allows the cluster to be registered. |
-| `temp-resource-id` | No | The ID used to allow the wizard to recognize when the resource has been added. |
 | `autoops-es-url` | No | The Elasticsearch endpoint to fetch data from Elasticsearch. |
 | `es-username` | Yes | The Elasticsearch username used to fetch data from Elasticsearch. Requires password. |
 | `es-password` | Yes | The Elasticsearch password used to fetch data from Elasticsearch. Requires username. |
@@ -23,7 +22,6 @@ Use the `k8s/autoops_agent_deployment.yaml` deployment configuration to install 
 
 ```sh
 kubectl create secret generic autoops-secret \
-  --from-literal=temp-resource-id="<Provided by AutoOps installation wizard>" \
   --from-literal=autoops-otel-url="<Provided by AutoOps installation wizard>" \
   --from-literal=cloud-connected-mode-api-key="<Provided by AutoOps installation wizard>" \
   --from-literal=cloud-connected-mode-api-url="<Provided by AutoOps installation wizard if needed>" \
@@ -37,7 +35,6 @@ kubectl apply -f https://raw.githubusercontent.com/elastic/autoops-install/main/
 
 ```sh
 kubectl create secret generic autoops-secret \
-  --from-literal=temp-resource-id="<Provided by AutoOps installation wizard>" \
   --from-literal=autoops-otel-url="<Provided by AutoOps installation wizard>" \
   --from-literal=cloud-connected-mode-api-key="<Provided by AutoOps installation wizard>" \
   --from-literal=cloud-connected-mode-api-url="<Provided by AutoOps installation wizard if needed>" \
@@ -45,6 +42,18 @@ kubectl create secret generic autoops-secret \
   --from-literal=es-api-key="<your-es-api-key>" && \
 kubectl apply -f https://raw.githubusercontent.com/elastic/autoops-install/main/k8s/autoops_agent_deployment.yaml
 ```
+
+### Upgrading or re-installing on Kubernetes
+
+The commands above are for a first install. On a cluster that already has the agent, `kubectl create secret` fails because `autoops-secret` exists, and the manifest is then not applied. The running agent is not changed.
+
+To move an existing agent to a newer version, either use [`upgrade/upgrade_autoops.sh`](#upgrading-an-installed-agent), which keeps your own changes to the Deployment, or apply the manifest alone:
+
+```sh
+kubectl apply -f https://raw.githubusercontent.com/elastic/autoops-install/main/k8s/autoops_agent_deployment.yaml
+```
+
+The existing Secret is kept and still works. Keys the new version does not read, such as `autoops-token` and `temp-resource-id`, are ignored.
 
 # Linux Installation
 
@@ -57,12 +66,12 @@ Use the `install_autoops.sh` script in order to install a new agent on your Linu
 | `otel-endpoint` | No  | The URL where OTel data is delivered for AutoOps. |
 | `ccm-api-key` | No  | The Elastic Cloud API Key that allows the cluster to be registered. |
 | `ccm-api-url` | Yes | The Elastic Cloud endpoint that allows the cluster to be registered. |
-| `temp-resource-id` | No | The ID used to allow the wizard to recognize when the resource has been added. |
 | `es-endpoint` | No | The Elasticsearch endpoint to fetch data from Elasticsearch. |
 | `es-username` | Yes | The Elasticsearch username used to fetch data from Elasticsearch. Requires password. |
 | `es-password` | Yes | The Elasticsearch password used to fetch data from Elasticsearch. Requires username. |
 | `es-api-key` | Yes | The Elasticsearch API Key used to fetch data from Elasticsearch. Cannot be suppled with username or password. |
 | `version` | Yes | Allows the version of the Elastic Agent to be overridden. Has to be 9.1.4 or later. **Note**: does **not** need to match the Elastic Stack version and this should not be used unless requested. |
+| `reinstall` | Yes | Replaces an Elastic Agent that is already installed. Takes no value. See [Upgrading or re-installing on Linux](#upgrading-or-re-installing-on-linux). |
 
 ### Installation with Elasticsearch Basic Auth (Username / Password)
 
@@ -71,7 +80,6 @@ Use the `install_autoops.sh` script in order to install a new agent on your Linu
   --otel-endpoint "<Provided by AutoOps installation wizard>" \
   --ccm-api-key "<Provided by AutoOps installation wizard>" \
   --ccm-api-url "<Provided by AutoOps installation wizard if needed>" \
-  --temp-resource-id "<Provided by AutoOps installation wizard>" \
   --es-endpoint "<your-es-url>" \
   --es-username "<your-es-user>" \
   --es-password "<your-es-pass>"
@@ -84,10 +92,27 @@ Use the `install_autoops.sh` script in order to install a new agent on your Linu
   --otel-endpoint "<Provided by AutoOps installation wizard>" \
   --ccm-api-key "<Provided by AutoOps installation wizard>" \
   --ccm-api-url "<Provided by AutoOps installation wizard if needed>" \
-  --temp-resource-id "<Provided by AutoOps installation wizard>" \
   --es-endpoint "<your-es-url>" \
   --es-api-key "<your-es-api-key>"
 ```
+
+### Upgrading or re-installing on Linux
+
+When an Elastic Agent is already installed, `install_autoops.sh` stops and changes nothing. To move to a newer version, run the same command again with the new `--version` and add `--reinstall`:
+
+```sh
+./install_autoops.sh \
+  --version "<new version>" \
+  --reinstall \
+  --otel-endpoint "<Provided by AutoOps installation wizard>" \
+  --ccm-api-key "<Provided by AutoOps installation wizard>" \
+  --es-endpoint "<your-es-url>" \
+  --es-api-key "<your-es-api-key>"
+```
+
+`--reinstall` removes the installed agent and installs a fresh one. The new agent gets the configuration file of the new version, and the environment file is written again from the parameters you pass, so an old `AUTOOPS_TOKEN` is gone afterwards. Pass all your parameters again; nothing is carried over from the old install.
+
+> **Warning**: `--reinstall` removes whatever Elastic Agent is installed on the machine, also one that is managed by Fleet or used for something other than AutoOps. There is no automatic way back to the previous version.
 
 # Upgrading an installed agent
 
@@ -99,7 +124,7 @@ Use `upgrade/upgrade_autoops.sh` to move an installed agent to a newer version w
 | Docker / Podman | Recreates the container on the new image with the same environment, command, restart policy, memory and CPU limits, network, user, volumes, `--add-host` entries and published ports. The old container is kept as `<name>.autoops-backup`. |
 | ECK (`AutoOpsAgentPolicy`) | Changes nothing. Prints the `kubectl patch` command that sets `spec.version`. |
 | Helm | Changes nothing. Prints the `helm upgrade` command to use. |
-| Linux service | Not supported yet. Re-run `linux/install_autoops.sh` with the new `--version`. |
+| Linux service | Not supported yet. Re-run `linux/install_autoops.sh` with the new `--version` and `--reinstall`, see [Upgrading or re-installing on Linux](#upgrading-or-re-installing-on-linux). |
 
 The script never prints secret values: environment variables are listed by name only.
 
@@ -154,6 +179,8 @@ A memory limit makes the container runtime restart the agent when it uses more t
 | `--allow-downgrade` | All | Allow `--version` to be older than the installed version. |
 | `--no-defaults` | All | Change the version only; do not add recommended settings. |
 | `--memory-limit` | Kubernetes, Docker / Podman | Set this memory limit on the agent, for example `512Mi` or `1Gi`. |
+| `--keep-unused-env` | Kubernetes, Docker / Podman | Keep `AUTOOPS_TOKEN` and `AUTOOPS_TEMP_RESOURCE_ID` on the agent even when the new version no longer reads them. |
+| `--reset-config` | Kubernetes, Docker / Podman | The agent runs a configuration file of your own: switch it to the one inside the new image (`otel_samples/autoops_es.yml`). |
 | `--namespace`, `--all-namespaces` | Kubernetes | Where to look for the Deployment. Defaults to the current namespace. |
 | `--context` | Kubernetes | The `kubectl` context to use. |
 | `--deployment` | Kubernetes | The Deployment name, if it is not `autoops-elastic-agent`. |
@@ -171,6 +198,19 @@ Some versions changed the agent's own configuration (`otel_samples/autoops_es*.y
 |--------------|-------|----------------------|
 | The exporter `otlphttp` was renamed to `otlp_http`. An agent started with `--set exporters::otlphttp::...` does not start on the new version. | `9.3.2` | Docker / Podman: renames the option in the command of the new container, and says so in the plan. Kubernetes: stops with exit code `3` and tells you what to edit, because the image and the arguments must change together. |
 | The agent authenticates with `ELASTIC_CLOUD_CONNECTED_MODE_API_KEY` instead of `AUTOOPS_TOKEN`. Without the variable the agent starts, but cannot send data. | `9.4.9` (9.4), `9.5.6` | Stops with exit code `3` when the variable is not set. The script does not add variables. On Kubernetes, variables that come from `envFrom` are not checked. |
+
+### The AutoOps token and the configuration file
+
+AutoOps no longer uses the AutoOps token. From `9.4.9` (9.4) and `9.5.6` the agent authenticates with `ELASTIC_CLOUD_CONNECTED_MODE_API_KEY`, and its configuration does not read `AUTOOPS_TOKEN` or `AUTOOPS_TEMP_RESOURCE_ID` any more. New tokens are no longer issued.
+
+| Case | What the script does |
+|------|----------------------|
+| The agent runs the configuration inside the image (`--config otel_samples/autoops_es.yml`) | The new image brings the new configuration, so nothing has to be copied. When the new version uses the API key, `AUTOOPS_TOKEN` and `AUTOOPS_TEMP_RESOURCE_ID` are removed from the agent. The plan lists them by name. Use `--keep-unused-env` to keep them. |
+| The agent runs a configuration file of your own | The file is kept as it is and is **not** updated; the plan says so. A copy of an older version still sends the token, so the two variables are kept. Use `--reset-config` to switch to the configuration inside the image; settings you made in your file are then not carried over. |
+| The agent is already on the requested version and still has the two variables | They are removed, so you can run the script only to clean up. |
+| A downgrade from an API key version to a token version, on an agent that has no `AUTOOPS_TOKEN` | Stops with exit code `3`: that version could not send data, and a new token cannot be issued. |
+
+A rollback brings the removed variables back: the backup container, or the previous Deployment revision, still has them. On Kubernetes the script removes the variables from the container only. Their values stay in the Secret they came from; remove those keys yourself once you no longer need to roll back.
 
 ### Exit Codes
 

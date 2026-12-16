@@ -16,6 +16,9 @@ update or add tests for every behavior change, and run `bash upgrade/test_upgrad
 The tests use mock `kubectl`, `docker` and `podman` commands, so they need no cluster or
 container runtime.
 
+`linux/install_autoops.sh` has `linux/test_install_autoops.sh` (mock `sudo`, `systemctl` and a
+made-up agent package): update it for every behavior change and run `bash linux/test_install_autoops.sh`.
+
 ## Upgrade script rules
 
 `upgrade/upgrade_autoops.sh` runs on customer machines against a working agent:
