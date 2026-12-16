@@ -19,6 +19,10 @@ container runtime.
 `linux/install_autoops.sh` has `linux/test_install_autoops.sh` (mock `sudo`, `systemctl` and a
 made-up agent package): update it for every behavior change and run `bash linux/test_install_autoops.sh`.
 
+`skills/autoops-agent` describes these scripts to AI assistants. When an option, an exit code, a
+default or an install command changes, update the skill too and run `bash skills/test_skills.sh`,
+which checks the skill's links and that every script option it mentions exists.
+
 ## Upgrade script rules
 
 `upgrade/upgrade_autoops.sh` runs on customer machines against a working agent:

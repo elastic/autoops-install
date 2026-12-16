@@ -19,3 +19,10 @@ steps:
       provider: "gcp"
       imagePrefix: "core-ubuntu-2204"
       machineType: "n2-standard-2" # small!
+
+  - label: ":bash: Test skills"
+    command: "./skills/test_skills.sh"
+    agents:
+      provider: "gcp"
+      imagePrefix: "core-ubuntu-2204"
+      machineType: "n2-standard-2" # small!
