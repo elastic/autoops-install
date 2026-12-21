@@ -229,6 +229,12 @@ A rollback brings the removed variables back: the backup container, or the previ
 - Environment variable values that span several lines are not supported.
 - Only one backup container is kept; a new upgrade replaces it.
 
+# Agent skill
+
+`skills/autoops-agent` is a skill for AI assistants. It tells an assistant how to install, upgrade, re-install, roll back and troubleshoot the AutoOps agent with the scripts in this repository, without handling secret values. Point your assistant at `skills/autoops-agent/SKILL.md`; it reads the files under `references/` as needed.
+
+The skill covers the agent only. Connecting the cluster in Elastic Cloud (terms, Cloud Connect key) is the `cloud-connect-cluster` skill.
+
 # Diagnostic Tools
 
 ## Connectivity Check
