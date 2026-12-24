@@ -24,8 +24,8 @@ Install one agent per cluster. Prefer a machine that is not an Elasticsearch dat
   --es-api-key "<es-api-key>"
 ```
 
-Optional: `--version <version>`, `--ccm-api-url <url>`, and `--es-username` with `--es-password` instead of
-`--es-api-key`. The script needs `sudo` and systemd. It stops without changing anything when an Elastic Agent is
+Optional: `--version <version>`, `--ccm-api-url <url>`, `--memory-limit <size>` (see [Memory](#memory)), and
+`--es-username` with `--es-password` instead of `--es-api-key`. The script needs `sudo` and systemd. It stops without changing anything when an Elastic Agent is
 already installed; see [upgrade.md](upgrade.md#linux-service).
 
 ## Kubernetes manifest
@@ -54,11 +54,18 @@ ECK install today needs operator 3.6.0 or later.
 
 ## Memory
 
-The manifest and the wizard commands set no memory limit. For an agent that should not grow without bound, set one
-after the install with the upgrade script, which also sets the matching `GOMEMLIMIT`:
+No install path sets a memory limit by default, because the right size depends on the number of indices and shards in
+the monitored cluster. 512Mi is a starting point. `GOMEMLIMIT` is always 80% of the limit and never a fixed number: a
+value that is too low makes the agent spend its CPU on freeing memory.
+
+| Install               | Memory limit                                      | `GOMEMLIMIT`                                                    |
+| --------------------- | ------------------------------------------------- | --------------------------------------------------------------- |
+| Linux                 | `--memory-limit 512Mi` on `linux/install_autoops.sh` | 80% of the limit. `--gomemlimit <value>` sets another value     |
+| Kubernetes manifest   | `resources.limits.memory` in the manifest         | Set by the container at start: 80% of the limit, or of the memory the node can allocate when there is no limit. A `GOMEMLIMIT` under `env` wins |
+| Docker, Podman        | `--memory` in the wizard command                  | Not set on its own. Add `--env GOMEMLIMIT=<80% of the limit>`   |
+
+On an agent that is already installed (Kubernetes manifest, Docker, Podman), the upgrade script sets both:
 
 ```sh
 ./upgrade/upgrade_autoops.sh --memory-limit 512Mi --dry-run
 ```
-
-512Mi is a starting point. The right size depends on the number of indices and shards in the monitored cluster.

@@ -55,6 +55,20 @@ kubectl apply -f https://raw.githubusercontent.com/elastic/autoops-install/main/
 
 The existing Secret is kept and still works. Keys the new version does not read, such as `autoops-token` and `temp-resource-id`, are ignored.
 
+### Memory on Kubernetes
+
+The agent container sets `GOMEMLIMIT` itself when it starts: 80% of its memory limit. `GOMEMLIMIT` makes the agent free memory before it reaches the limit, so it is less likely to be `OOMKilled`. The start of the container log shows the value, for example `GOMEMLIMIT=409MiB (80% of the memory limit)`.
+
+| Case | `GOMEMLIMIT` |
+|------|--------------|
+| The container has a memory limit (`resources.limits.memory`) | 80% of that limit. Change the limit and the next start follows it; there is no second value to edit. |
+| The container has no memory limit (the default in the manifest) | 80% of the memory the node can allocate, because that is what Kubernetes reports as the limit. This keeps the agent from using all the memory of the node, but it does not keep it small. |
+| You add a `GOMEMLIMIT` entry to the container's `env` | Your value is used as it is. |
+
+The manifest sets no memory limit, because the right size depends on the number of indices and shards in the monitored cluster. To set one, edit `resources` in the manifest, or use [`upgrade/upgrade_autoops.sh --memory-limit`](#recommended-settings) on an installed agent. 512Mi is a starting point.
+
+To do this, the manifest starts the container with its own `command`, which computes the value and then starts the agent the way the image does. If you replace the `command`, set `GOMEMLIMIT` under `env` yourself.
+
 # Linux Installation
 
 Copy or otherwise use the script located in `linux/install_autoops.sh`. This script uses the Elastic Agent's installer and to install it as a service and sets the CLI parameters as configuration for it.
@@ -72,6 +86,8 @@ Use the `install_autoops.sh` script in order to install a new agent on your Linu
 | `es-api-key` | Yes | The Elasticsearch API Key used to fetch data from Elasticsearch. Cannot be suppled with username or password. |
 | `version` | Yes | Allows the version of the Elastic Agent to be overridden. Has to be 9.1.4 or later. **Note**: does **not** need to match the Elastic Stack version and this should not be used unless requested. |
 | `reinstall` | Yes | Replaces an Elastic Agent that is already installed. Takes no value. See [Upgrading or re-installing on Linux](#upgrading-or-re-installing-on-linux). |
+| `memory-limit` | Yes | A memory limit for the agent service, for example `512Mi` or `1Gi`. Also sets `GOMEMLIMIT` to 80% of it. See [Memory on Linux](#memory-on-linux). |
+| `gomemlimit` | Yes | A `GOMEMLIMIT` of your own, for example `400MiB`. It is used instead of the 80% value. |
 
 ### Installation with Elasticsearch Basic Auth (Username / Password)
 
@@ -96,6 +112,30 @@ Use the `install_autoops.sh` script in order to install a new agent on your Linu
   --es-api-key "<your-es-api-key>"
 ```
 
+### Memory on Linux
+
+By default the script sets no memory limit and no `GOMEMLIMIT`, because the right size depends on the number of indices and shards in the monitored cluster. Without a limit the agent can use the memory of the machine.
+
+```sh
+./install_autoops.sh \
+  --memory-limit 512Mi \
+  --otel-endpoint "<Provided by AutoOps installation wizard>" \
+  --ccm-api-key "<Provided by AutoOps installation wizard>" \
+  --es-endpoint "<your-es-url>" \
+  --es-api-key "<your-es-api-key>"
+```
+
+| You pass | Memory limit (systemd `MemoryMax`) | `GOMEMLIMIT` |
+|----------|------------------------------------|--------------|
+| Nothing | Not set | Not set |
+| `--memory-limit 512Mi` | 512Mi | `409MiB`, which is 80% of the limit |
+| `--memory-limit 1Gi --gomemlimit 700MiB` | 1Gi | `700MiB`, as you set it |
+| `--gomemlimit 400MiB` | Not set | `400MiB`, as you set it |
+
+The environment variables `AUTOOPS_MEMORY_LIMIT` and `GOMEMLIMIT` do the same as the two options; an option wins over its variable. The limit is written to `/etc/systemd/system/elastic-agent.service.d/autoops-memory.conf` and `GOMEMLIMIT` to `autoops-env.conf` in the same directory. When the service uses more than the limit, systemd stops it and starts it again, which shows as a short gap in the data.
+
+Do not set `GOMEMLIMIT` much lower than the agent needs: the agent then spends its CPU on freeing memory. `GOMEMLIMIT` also does not repair an agent whose memory grows without end; upgrade the agent for that.
+
 ### Upgrading or re-installing on Linux
 
 When an Elastic Agent is already installed, `install_autoops.sh` stops and changes nothing. To move to a newer version, run the same command again with the new `--version` and add `--reinstall`:
@@ -110,9 +150,20 @@ When an Elastic Agent is already installed, `install_autoops.sh` stops and chang
   --es-api-key "<your-es-api-key>"
 ```
 
-`--reinstall` removes the installed agent and installs a fresh one. The new agent gets the configuration file of the new version, and the environment file is written again from the parameters you pass, so an old `AUTOOPS_TOKEN` is gone afterwards. Pass all your parameters again; nothing is carried over from the old install.
+`--reinstall` removes the installed agent and installs a fresh one. This includes the memory limit: without `--memory-limit` the new install has none. The new agent gets the configuration file of the new version, and the environment file is written again from the parameters you pass, so an old `AUTOOPS_TOKEN` is gone afterwards. Pass all your parameters again; nothing is carried over from the old install.
 
 > **Warning**: `--reinstall` removes whatever Elastic Agent is installed on the machine, also one that is managed by Fleet or used for something other than AutoOps. There is no automatic way back to the previous version.
+
+# Docker and Podman Installation
+
+The `docker run` / `podman run` command comes from the AutoOps Installation Wizard and is not kept in this repository. The container sets no `GOMEMLIMIT` on its own. When you give it a memory limit, add `GOMEMLIMIT` at 80% of that limit to the same command, and change both together:
+
+```sh
+  --memory 512m \
+  --env GOMEMLIMIT=409MiB \
+```
+
+For a container that is already running, `upgrade/upgrade_autoops.sh --memory-limit 512Mi` sets both, see [Recommended settings](#recommended-settings).
 
 # Upgrading an installed agent
 

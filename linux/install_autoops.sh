@@ -15,6 +15,12 @@
 #   --es-username myuser \
 #   --es-password mypass
 #
+# Optional memory settings:
+#   --memory-limit 512Mi   Limit the service's memory (systemd MemoryMax) and set
+#                          GOMEMLIMIT to 80% of it.
+#   --gomemlimit 400MiB    Set GOMEMLIMIT yourself. It wins over the derived value.
+# Without --memory-limit no limit is set and no GOMEMLIMIT is derived.
+#
 # When an Elastic Agent is already installed, the script stops without changing
 # anything. Add --reinstall to replace it with the given version.
 
@@ -28,6 +34,11 @@ REINSTALL=false
 INSTALL_DIR="${AUTOOPS_INSTALL_DIR:-/opt/Elastic/Agent}"
 CACHE_DIR="${AUTOOPS_CACHE_DIR:-$HOME/.cache/elastic-agent-installer}"
 ELASTIC_CLOUD_CONNECTED_MODE_API_URL=""
+
+# Memory (both optional)
+MEMORY_LIMIT="${AUTOOPS_MEMORY_LIMIT:-}"  # for example 512Mi or 1Gi; empty means no limit
+USER_GOMEMLIMIT="${GOMEMLIMIT:-}"         # a GOMEMLIMIT you set yourself, for example 400MiB
+GOMEMLIMIT_PERCENT=80                     # GOMEMLIMIT as a share of the memory limit
 
 # Required (populated by flags)
 AUTOOPS_ES_URL=""
@@ -56,6 +67,8 @@ while [[ "$#" -gt 0 ]]; do
     --cache-dir) CACHE_DIR="$2"; shift 2;;
     --do-not-delete) DO_NOT_DELETE=true; shift;;
     --reinstall) REINSTALL=true; shift;;
+    --memory-limit) MEMORY_LIMIT="$2"; shift 2;;
+    --gomemlimit) USER_GOMEMLIMIT="$2"; shift 2;;
     *) echo "Unknown parameter: $1"; exit 1;;
   esac
 done
@@ -75,6 +88,39 @@ elif [[ -n "$AUTOOPS_ES_API_KEY" && ( -n "$AUTOOPS_ES_USERNAME" || -n "$AUTOOPS_
   echo "Error: --es-api-key cannot be combined with --es-username/--es-password"; exit 1
 elif [[ ( -n "$AUTOOPS_ES_USERNAME" && -z "$AUTOOPS_ES_PASSWORD" ) || ( -z "$AUTOOPS_ES_USERNAME" && -n "$AUTOOPS_ES_PASSWORD" ) ]]; then
   echo "Error: --es-username and --es-password must be provided together"; exit 1
+fi
+
+# ---------------------------
+# Memory settings
+# ---------------------------
+# GOMEMLIMIT makes the Go runtime free memory before the limit is reached. It is
+# derived from the memory limit, because a value that is too low for the
+# monitored cluster makes the agent spend its CPU on garbage collection. Without
+# a memory limit there is nothing to derive it from, so none is set.
+MEMORY_LIMIT_BYTES=""
+AGENT_GOMEMLIMIT=""
+
+if [[ -n "$MEMORY_LIMIT" ]]; then
+  if [[ ! "$MEMORY_LIMIT" =~ ^([1-9][0-9]*)(Mi|Gi)$ ]]; then
+    echo "Error: --memory-limit must look like 512Mi or 1Gi (got '${MEMORY_LIMIT}')"; exit 1
+  fi
+  case "${BASH_REMATCH[2]}" in
+    Mi) MEMORY_LIMIT_BYTES=$((BASH_REMATCH[1] * 1024 * 1024)) ;;
+    Gi) MEMORY_LIMIT_BYTES=$((BASH_REMATCH[1] * 1024 * 1024 * 1024)) ;;
+  esac
+  DERIVED_MIB=$((MEMORY_LIMIT_BYTES * GOMEMLIMIT_PERCENT / 100 / 1024 / 1024))
+  if [[ "$DERIVED_MIB" -lt 1 ]]; then
+    echo "Error: --memory-limit ${MEMORY_LIMIT} is too small"; exit 1
+  fi
+  AGENT_GOMEMLIMIT="${DERIVED_MIB}MiB"
+fi
+
+if [[ -n "$USER_GOMEMLIMIT" ]]; then
+  # The forms the Go runtime reads: a number of bytes, or a number with a unit.
+  if [[ ! "$USER_GOMEMLIMIT" =~ ^[1-9][0-9]*(B|KiB|MiB|GiB|TiB)?$ ]]; then
+    echo "Error: GOMEMLIMIT must look like 400MiB or 1GiB (got '${USER_GOMEMLIMIT}')"; exit 1
+  fi
+  AGENT_GOMEMLIMIT="$USER_GOMEMLIMIT"
 fi
 
 # ---------------------------
@@ -229,6 +275,36 @@ elif [[ -n "${AUTOOPS_ES_USERNAME}" && -n "${AUTOOPS_ES_PASSWORD}" ]]; then
 Environment="AUTOOPS_ES_USERNAME=${AUTOOPS_ES_USERNAME}"
 Environment="AUTOOPS_ES_PASSWORD=${AUTOOPS_ES_PASSWORD}"
 EOF
+fi
+
+if [[ -n "${AGENT_GOMEMLIMIT}" ]]; then
+  sudo tee -a /etc/systemd/system/elastic-agent.service.d/autoops-env.conf >/dev/null <<EOF
+Environment="GOMEMLIMIT=${AGENT_GOMEMLIMIT}"
+EOF
+fi
+
+# The memory limit has its own file, so it can be changed without touching the
+# credentials. Without --memory-limit the file is written empty, so a limit from
+# an earlier install does not stay behind.
+if [[ -n "${MEMORY_LIMIT_BYTES}" ]]; then
+  sudo tee /etc/systemd/system/elastic-agent.service.d/autoops-memory.conf >/dev/null <<EOF
+[Service]
+MemoryMax=${MEMORY_LIMIT_BYTES}
+EOF
+  if [[ -n "${USER_GOMEMLIMIT}" ]]; then
+    echo "Memory limit: ${MEMORY_LIMIT}. GOMEMLIMIT: ${AGENT_GOMEMLIMIT} (as you set it)."
+  else
+    echo "Memory limit: ${MEMORY_LIMIT}. GOMEMLIMIT: ${AGENT_GOMEMLIMIT} (${GOMEMLIMIT_PERCENT}% of the memory limit)."
+  fi
+else
+  sudo tee /etc/systemd/system/elastic-agent.service.d/autoops-memory.conf >/dev/null <<EOF
+# No memory limit. Set one with: install_autoops.sh --memory-limit <size>
+EOF
+  if [[ -n "${USER_GOMEMLIMIT}" ]]; then
+    echo "Memory limit: not set. GOMEMLIMIT: ${AGENT_GOMEMLIMIT} (as you set it)."
+  else
+    echo "Memory limit: not set, so GOMEMLIMIT is not set either. To set both, use --memory-limit <size>, for example --memory-limit 512Mi."
+  fi
 fi
 
 sudo systemctl daemon-reexec
