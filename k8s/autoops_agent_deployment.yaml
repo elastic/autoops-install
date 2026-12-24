@@ -30,10 +30,39 @@ spec:
         app.kubernetes.io/name: autoops-elastic-agent
     spec:
       containers:
-        - args:
+        # The command sets GOMEMLIMIT and then starts the agent the way the image
+        # does (/usr/bin/tini -- /usr/local/bin/docker-entrypoint), with the args
+        # below. GOMEMLIMIT is 80% of the container's memory limit, so the Go
+        # runtime frees memory before the limit is reached. It follows the limit:
+        # change resources.limits.memory and the next start picks it up.
+        # To use your own value, add a GOMEMLIMIT entry under env; it wins.
+        - command:
+            - /usr/bin/tini
+            - '--'
+            - /bin/bash
+            - '-c'
+            - |
+              if [[ -z "${GOMEMLIMIT:-}" && "${AUTOOPS_MEMORY_LIMIT_BYTES:-}" =~ ^[0-9]+$ ]]; then
+                (( mib = AUTOOPS_MEMORY_LIMIT_BYTES * 80 / 100 / 1024 / 1024 ))
+                if [[ "$mib" -gt 0 ]]; then
+                  export GOMEMLIMIT="${mib}MiB"
+                  echo "GOMEMLIMIT=${GOMEMLIMIT} (80% of the memory limit)" >&2
+                fi
+              fi
+              exec /usr/local/bin/docker-entrypoint "$@"
+            - autoops-elastic-agent
+          args:
             - '--config'
             - otel_samples/autoops_es.yml
           env:
+            # The container's memory limit in bytes. Without a limit under
+            # resources, Kubernetes gives the memory the node can allocate.
+            - name: AUTOOPS_MEMORY_LIMIT_BYTES
+              valueFrom:
+                resourceFieldRef:
+                  containerName: autoops-elastic-agent
+                  resource: limits.memory
+                  divisor: '1'
             - name: AUTOOPS_ES_URL
               valueFrom:
                 secretKeyRef:
@@ -77,6 +106,14 @@ spec:
             docker.elastic.co/elastic-agent/elastic-otel-collector-wolfi:9.4.9
           imagePullPolicy: Always
           name: autoops-elastic-agent
+          # No memory limit by default: the right size depends on the number of
+          # indices and shards in the monitored cluster. To set one, replace {} with
+          # for example:
+          #   limits:
+          #     memory: 512Mi
+          #   requests:
+          #     memory: 512Mi
+          # GOMEMLIMIT follows it; there is nothing else to change.
           resources: {}
           terminationMessagePath: /dev/termination-log
           terminationMessagePolicy: File

@@ -70,14 +70,18 @@ EOF
 chmod +x "${MOCK_BIN}/sudo" "${MOCK_BIN}/systemctl" "${MOCK_BIN}/curl"
 
 ENV_FILE="${MOCK_ROOT}/etc/systemd/system/elastic-agent.service.d/autoops-env.conf"
+MEMORY_FILE="${MOCK_ROOT}/etc/systemd/system/elastic-agent.service.d/autoops-memory.conf"
 INSTALL_DIR="${WORK}/opt/Elastic/Agent"
+TEST_GOMEMLIMIT=""      # GOMEMLIMIT in the environment of the script
+TEST_MEMORY_LIMIT=""    # AUTOOPS_MEMORY_LIMIT in the environment of the script
 OUTPUT=""
 RC=0
 
 # run_install [args...]: runs the script with the required flags plus the given ones.
 run_install() {
   : >"$MOCK_LOG"
-  OUTPUT="$(PATH="${MOCK_BIN}:${PATH}" MOCK_LOG="$MOCK_LOG" MOCK_ROOT="$MOCK_ROOT" \
+  OUTPUT="$(GOMEMLIMIT="$TEST_GOMEMLIMIT" AUTOOPS_MEMORY_LIMIT="$TEST_MEMORY_LIMIT" \
+    PATH="${MOCK_BIN}:${PATH}" MOCK_LOG="$MOCK_LOG" MOCK_ROOT="$MOCK_ROOT" \
     MOCK_INSTALL_RC="${MOCK_INSTALL_RC:-0}" AUTOOPS_INSTALL_DIR="$INSTALL_DIR" \
     bash "$INSTALL_SCRIPT" --version "$VERSION" --cache-dir "$CACHE" \
     --es-endpoint http://es.test:9200 --otel-endpoint http://otel.test:4318 \
@@ -88,6 +92,8 @@ run_install() {
 reset_state() {
   rm -rf "$MOCK_ROOT" "${WORK}/opt"
   MOCK_INSTALL_RC=0
+  TEST_GOMEMLIMIT=""
+  TEST_MEMORY_LIMIT=""
 }
 
 log_test() { echo; echo "TEST: $1"; }
@@ -98,6 +104,9 @@ assert_output() { if [[ "$OUTPUT" == *"$1"* ]]; then pass "output has: $1"; else
 assert_no_output() { if [[ "$OUTPUT" != *"$1"* ]]; then pass "output does not have: $1"; else fail "output has: $1"; fi; }
 assert_called() { if grep -qF -- "$1" "$MOCK_LOG"; then pass "called: $1"; else fail "not called: $1"; fi; }
 assert_not_called() { if ! grep -qF -- "$1" "$MOCK_LOG"; then pass "not called: $1"; else fail "called: $1"; fi; }
+assert_file_has() { if grep -qxF -- "$2" "$1" 2>/dev/null; then pass "$(basename "$1") has: $2"; else fail "$(basename "$1") lacks: $2"; fi; }
+assert_file_lacks() { if ! grep -qF -- "$2" "$1" 2>/dev/null; then pass "$(basename "$1") does not have: $2"; else fail "$(basename "$1") has: $2"; fi; }
+assert_no_file() { if [[ ! -e "$1" ]]; then pass "no $(basename "$1")"; else fail "$(basename "$1") exists"; fi; }
 assert_nothing_called() { if [[ ! -s "$MOCK_LOG" ]]; then pass "no command was run"; else fail "commands were run: $(tr '\n' ';' <"$MOCK_LOG")"; fi; }
 
 if command -v elastic-agent >/dev/null 2>&1; then
@@ -173,6 +182,89 @@ run_install --reinstall
 assert_rc 1
 assert_output "previous agent may already have been removed"
 assert_not_called "systemctl"
+
+log_test "no memory limit: no GOMEMLIMIT and no MemoryMax"
+reset_state
+run_install
+assert_rc 0
+assert_file_lacks "$ENV_FILE" "GOMEMLIMIT"
+assert_file_lacks "$MEMORY_FILE" "MemoryMax"
+assert_output "Memory limit: not set, so GOMEMLIMIT is not set either."
+
+log_test "--memory-limit 512Mi: MemoryMax and GOMEMLIMIT at 80%"
+reset_state
+run_install --memory-limit 512Mi
+assert_rc 0
+assert_file_has "$MEMORY_FILE" "[Service]"
+assert_file_has "$MEMORY_FILE" "MemoryMax=536870912"
+assert_file_has "$ENV_FILE" 'Environment="GOMEMLIMIT=409MiB"'
+assert_output "GOMEMLIMIT: 409MiB (80% of the memory limit)"
+
+log_test "--memory-limit 2Gi: GOMEMLIMIT follows the limit"
+reset_state
+run_install --memory-limit 2Gi
+assert_rc 0
+assert_file_has "$MEMORY_FILE" "MemoryMax=2147483648"
+assert_file_has "$ENV_FILE" 'Environment="GOMEMLIMIT=1638MiB"'
+
+log_test "AUTOOPS_MEMORY_LIMIT: the same as --memory-limit"
+reset_state
+TEST_MEMORY_LIMIT=1Gi
+run_install
+assert_rc 0
+assert_file_has "$MEMORY_FILE" "MemoryMax=1073741824"
+assert_file_has "$ENV_FILE" 'Environment="GOMEMLIMIT=819MiB"'
+
+log_test "--gomemlimit with --memory-limit: the given value wins"
+reset_state
+run_install --memory-limit 1Gi --gomemlimit 700MiB
+assert_rc 0
+assert_file_has "$MEMORY_FILE" "MemoryMax=1073741824"
+assert_file_has "$ENV_FILE" 'Environment="GOMEMLIMIT=700MiB"'
+assert_file_lacks "$ENV_FILE" "819MiB"
+assert_output "GOMEMLIMIT: 700MiB (as you set it)"
+
+log_test "GOMEMLIMIT in the environment: wins over the derived value"
+reset_state
+TEST_GOMEMLIMIT=600MiB
+run_install --memory-limit 1Gi
+assert_rc 0
+assert_file_has "$ENV_FILE" 'Environment="GOMEMLIMIT=600MiB"'
+assert_file_lacks "$ENV_FILE" "819MiB"
+
+log_test "--gomemlimit without a memory limit: set as given, no MemoryMax"
+reset_state
+run_install --gomemlimit 400MiB
+assert_rc 0
+assert_file_has "$ENV_FILE" 'Environment="GOMEMLIMIT=400MiB"'
+assert_file_lacks "$MEMORY_FILE" "MemoryMax"
+
+log_test "--reinstall without --memory-limit: the old limit does not stay behind"
+reset_state
+run_install --memory-limit 512Mi
+mkdir -p "$INSTALL_DIR"
+run_install --reinstall
+assert_rc 0
+assert_file_lacks "$MEMORY_FILE" "MemoryMax"
+assert_file_lacks "$ENV_FILE" "GOMEMLIMIT"
+
+log_test "bad --memory-limit: stops before changing anything"
+for bad in 512 512MB 1.5Gi 0Mi 1Mi "512Mi extra"; do
+  reset_state
+  run_install --memory-limit "$bad"
+  assert_rc 1
+  assert_nothing_called
+  assert_no_file "$ENV_FILE"
+done
+
+log_test "bad --gomemlimit: stops before changing anything"
+for bad in 400Mi abc 0 '400MiB"'; do
+  reset_state
+  run_install --gomemlimit "$bad"
+  assert_rc 1
+  assert_nothing_called
+  assert_no_file "$ENV_FILE"
+done
 
 echo
 echo "=============================="
